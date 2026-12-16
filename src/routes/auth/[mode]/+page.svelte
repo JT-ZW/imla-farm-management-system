@@ -24,7 +24,7 @@
 </script>
 
 <svelte:head>
-  <title>{content.title} · Imla</title>
+  <title>{content.title} · Imla Farm Management System</title>
   <meta name="description" content="Access your Imla farm management workspace." />
 </svelte:head>
 
