@@ -11,6 +11,7 @@
   import type { Interval } from '$lib/farm-reports';
   import Brand from '$lib/Brand.svelte';
   import ReportChart from '$lib/ReportChart.svelte';
+  import WorkspaceSettings from '$lib/WorkspaceSettings.svelte';
   import { makeBackup, readBackup, recordsCsv, validateFarm } from '$lib/farm-files';
   import type { Entry, Farm, Kind, PaymentType, ProductId } from '$lib/farm';
   import type { PageProps } from './$types';
@@ -70,11 +71,6 @@
   let paymentDate = $state('');
   let paymentRate = $state(0);
   let saleFilter = $state<'all' | PaymentType>('all');
-  let settingsProduct = $state<ProductId>('mushrooms');
-  let defaultPrice = $state(0);
-  let defaultGrams = $state(200);
-  let defaultUnit = $state('punnet');
-  let defaultCurrency = $state('USD');
   let parts = $derived((page.params.path ?? '').split('/').filter(Boolean));
   let product = $derived(parts[0] === 'products' ? products.find((item) => item.id === parts[1]) : undefined);
   let section = $derived((product ? parts[2] : parts[0]) || 'overview');
@@ -303,21 +299,6 @@
       feedback = { phase: 'error', title: 'Could not copy records', message: saveError };
     }
   }
-
-  function readDefaults(id: ProductId) {
-    const settings = farm.defaults[id];
-    defaultPrice = settings?.price ?? 0;
-    defaultGrams = settings?.grams ?? 200;
-    defaultUnit = settings?.unit ?? findProduct(id).saleUnit;
-  }
-
-  $effect(() => {
-    if (ready) readDefaults(settingsProduct);
-  });
-
-  $effect(() => {
-    defaultCurrency = farm.currency;
-  });
 
   function applyProductDefaults(entry: Entry) {
     const settings = farm.defaults[entry.product];
@@ -651,47 +632,14 @@
     {/if}
 
     {#if valid && section === 'settings'}
-      {#if canImportLegacy}
-        <section class="panel settings-panel import-panel">
-          <h2>Previous browser workspace</h2>
-          <p class="muted">Records from before sign-in was added are available on this browser. Copy them into the current account if they belong to you.</p>
-          <button class="quiet" disabled={saving} onclick={importLegacyFarm}>Copy previous records</button>
-        </section>
-      {/if}
-      <section class="panel settings-panel">
-        <h2>Sale defaults</h2><p class="muted">Saved defaults apply to new sales. You can change the price or pack size when recording each sale.</p>
-        <form onsubmit={async (event) => {
-          event.preventDefault();
-          if (defaultUnit.trim()) await persist({ ...farm, currency: defaultCurrency, defaults: { ...farm.defaults, [settingsProduct]: { price: defaultPrice, grams: defaultGrams, unit: defaultUnit.trim() } } }, 'Saving settings', 'Settings saved.');
-        }}>
-          <div class="fields">
-            <label>Product<select bind:value={settingsProduct}>{#each products as item}<option value={item.id}>{item.name}</option>{/each}</select></label>
-            <label>Farm currency<select bind:value={defaultCurrency} disabled={farm.entries.some((item) => item.kind === 'sale' || item.kind === 'expense')}><option value="USD">USD</option><option value="ZWG">ZWG</option><option value="ZAR">ZAR</option></select></label>
-            <label>Default price<input type="number" required min="0" step="0.01" bind:value={defaultPrice} /></label>
-            {#if settingsProduct === 'mushrooms'}<label>Punnet size (g)<input type="number" required min="1" step="1" bind:value={defaultGrams} /></label>
-            {:else}<label>Sale unit<input required maxlength="30" bind:value={defaultUnit} /></label>{/if}
-          </div>
-          {#if farm.entries.some((item) => item.kind === 'sale' || item.kind === 'expense')}<p class="muted">Currency is locked while sales or expenses exist.</p>{/if}
-          <button class="primary" disabled={!ready || saving}>Save settings</button>
-        </form>
-      </section>
-      <section class="panel settings-panel backup-panel">
-        <h2>Backup and export</h2>
-        <p class="muted">Download a backup to keep your records, settings, and batch links. CSV is for working with records in a spreadsheet.</p>
-        <div class="backup-actions">
-          <button class="primary" disabled={!ready || !!storageError} onclick={() => download('imla-' + today + '.json', makeBackup(farm), 'application/json')}><Download size={16} /> Download backup</button>
-          <button class="quiet" disabled={!ready || !farm.entries.length} onclick={() => download('imla-records-' + today + '.csv', recordsCsv(farm.entries, farm.entries, farm.currency), 'text/csv;charset=utf-8')}><Download size={16} /> Export all CSV</button>
-        </div>
-        <label class="restore-input">Restore an Imla backup <input type="file" accept=".json,application/json" onchange={inspectBackup} disabled={!ready || !!storageError} /></label>
-        {#if restoreError}<p class="alert" role="alert">{restoreError}</p>{/if}
-        {#if restoreCandidate}
-          <div class="restore-review">
-            <p>This backup contains {restoreCandidate.entries.length} records in {restoreCandidate.currency}. Restoring it will replace the current {farm.entries.length} records and settings.</p>
-            <button class="quiet" onclick={() => restoreCandidate = null}>Cancel</button>
-            <button class="danger" disabled={saving} onclick={restoreBackup}>Replace with backup</button>
-          </div>
-        {/if}
-      </section>
+      <WorkspaceSettings {farm} local={data.local} accountEmail={data.accountEmail} {ready} {saving} {storageError}
+        {canImportLegacy} {restoreCandidate} {restoreError}
+        onSave={(currency, defaults) => persist({ ...farm, currency, defaults }, 'Saving settings', 'Settings saved.')}
+        onBackup={() => download('imla-' + today + '.json', makeBackup(farm), 'application/json')}
+        onExport={(id) => download('imla-' + (id || 'all-records') + '-' + today + '.csv',
+          recordsCsv(farm.entries.filter((entry) => !id || entry.product === id), farm.entries, farm.currency), 'text/csv;charset=utf-8')}
+        onInspectBackup={inspectBackup} onCancelRestore={() => restoreCandidate = null} onRestore={restoreBackup}
+        onImportLegacy={importLegacyFarm} />
     {:else if valid}
       <section class="panel activity">
         <div class="panel-heading">
