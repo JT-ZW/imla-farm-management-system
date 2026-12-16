@@ -460,8 +460,8 @@
 </script>
 
 <svelte:head>
-  <title>{title} · Fieldbook</title>
-  <meta name="description" content="Track farm sales, expenses, growing batches and production in Fieldbook." />
+  <title>{title} · Imla Farm Management System</title>
+  <meta name="description" content="Track farm sales, expenses, growing batches and production in Imla Farm Management System." />
 </svelte:head>
 
 {#if mobileNav}<button class="scrim" aria-label="Close navigation" onclick={() => mobileNav = false}></button>{/if}
