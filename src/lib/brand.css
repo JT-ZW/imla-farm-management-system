@@ -1,0 +1,14 @@
+:root {
+  --brand-navy: #002748;
+  --brand-nav-hover: #173e59;
+  --brand-on-navy: #f1f7fb;
+  --brand-on-navy-muted: #c2d6e3;
+  --brand-green: #008000;
+  --brand-green-dark: #00672c;
+  --brand-green-hover: #005223;
+  --brand-mint: #d9f1d5;
+  --brand-focus: #237c47;
+  --brand-font: 'Quicksand Variable', 'Segoe UI', system-ui, sans-serif;
+  font-family: var(--brand-font);
+  font-weight: 550;
+}

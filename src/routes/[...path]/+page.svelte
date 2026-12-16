@@ -1,0 +1,839 @@
+<script lang="ts">
+  import { onMount, tick, untrack } from 'svelte';
+  import { page } from '$app/state';
+  import {
+    Activity, ArrowRight, ArrowUpRight, CalendarDays, Carrot, ChartNoAxesCombined,
+    ChevronDown, ChevronLeft, ChevronRight, ClipboardList, Download, Egg, Feather, LayoutGrid,
+    Leaf, LogOut, Menu, Package, Plus, Receipt, Search, Settings, ShoppingBasket, Sprout, Trash2, Wallet, Wheat, X
+  } from 'lucide-svelte';
+  import { amount, batchTotals, dateKey, emptyFarm, farmStorageKey, findProduct, isNonSaleUse, legacyFarmKey, loadFarm, mushroomStock, products, receiptDate, saveFarm, sum } from '$lib/farm';
+  import { cashReceipts, financialReport, mushroomOutputReport, otherOutputReport, PAGE_SIZE, salesReport } from '$lib/farm-reports';
+  import type { Interval } from '$lib/farm-reports';
+  import Brand from '$lib/Brand.svelte';
+  import ReportChart from '$lib/ReportChart.svelte';
+  import { makeBackup, readBackup, recordsCsv, validateFarm } from '$lib/farm-files';
+  import type { Entry, Farm, Kind, PaymentType, ProductId } from '$lib/farm';
+  import type { PageProps } from './$types';
+  import './farm.css';
+
+  let { data }: PageProps = $props();
+  const productIcons = { mushrooms: Sprout, covo: Carrot, chicks: Egg, broilers: Feather };
+  const kinds = {
+    sale: { label: 'Sale', plural: 'Sales', icon: ShoppingBasket, color: 'sage' },
+    expense: { label: 'Expense', plural: 'Expenses', icon: Receipt, color: 'amber' },
+    production: { label: 'Production', plural: 'Production', icon: Wheat, color: 'lime' },
+    batch: { label: 'Batch', plural: 'Batches', icon: Sprout, color: 'sage' },
+    spoilage: { label: 'Spoilage', plural: 'Spoilage', icon: Trash2, color: 'rose' },
+    sample: { label: 'Sample', plural: 'Samples', icon: Package, color: 'lime' },
+    home: { label: 'Home intake', plural: 'Home intake', icon: Leaf, color: 'sage' },
+    growth: { label: 'Growth check', plural: 'Growth checks', icon: Activity, color: 'rose' }
+  };
+  const navigation = [
+    { title: 'Dashboard', path: '/', icon: LayoutGrid },
+    { title: 'Sales', path: '/sales', icon: ShoppingBasket },
+    { title: 'Credit Sales', path: '/credit-sales', icon: Wallet },
+    { title: 'Production', path: '/production', icon: Wheat },
+    { title: 'Expenses', path: '/expenses', icon: Receipt },
+    { title: 'Financials', path: '/financials', icon: ChartNoAxesCombined }
+  ];
+  const sections: Record<string, Kind[]> = { sales: ['sale'], 'credit-sales': ['sale'], expenses: ['expense'], production: ['production', 'batch', 'growth', 'spoilage', 'sample', 'home'], batches: ['batch'], financials: ['sale', 'expense'] };
+  let farm = $state<Farm>(untrack(() => data.snapshot?.farm ?? emptyFarm()));
+  let revision = $state(untrack(() => data.snapshot?.revision ?? 0));
+  let saving = $state(false);
+  let saveError = $state('');
+  let ready = $state(false);
+  let feedback = $state<{ phase: 'confirm' | 'progress' | 'success' | 'error'; title: string; message: string; action?: string } | null>(null);
+  let feedbackDialog: HTMLDialogElement;
+  let feedbackAction: (() => void) | undefined;
+  let storageError = $state('');
+  let canImportLegacy = $state(false);
+  let mobileNav = $state(false);
+  let period = $state('30');
+  let financialPeriod = $state('all');
+  let productFilter = $state('');
+  let batchFilter = $state('');
+  let recordQuery = $state('');
+  let customStart = $state('');
+  let customEnd = $state('');
+  let restoreCandidate = $state<Farm | null>(null);
+  let restoreError = $state('');
+  let chartMode = $state<'sales' | 'expenses'>('sales');
+  let salesInterval = $state<Interval>('Daily');
+  let outputInterval = $state<Interval>('Daily');
+  let financeInterval = $state<Interval>('Weekly');
+  let tablePage = $state(0);
+  let sortDirection = $state<'newest' | 'oldest'>('newest');
+  let dialog: HTMLDialogElement;
+  let form = $state<Entry | null>(null);
+  let formError = $state('');
+  let recordingPayment = $state(false);
+  let paymentDate = $state('');
+  let paymentRate = $state(0);
+  let saleFilter = $state<'all' | PaymentType>('all');
+  let settingsProduct = $state<ProductId>('mushrooms');
+  let defaultPrice = $state(0);
+  let defaultGrams = $state(200);
+  let defaultUnit = $state('punnet');
+  let defaultCurrency = $state('USD');
+  let parts = $derived((page.params.path ?? '').split('/').filter(Boolean));
+  let product = $derived(parts[0] === 'products' ? products.find((item) => item.id === parts[1]) : undefined);
+  let section = $derived((product ? parts[2] : parts[0]) || 'overview');
+  let reportPeriod = $derived(section === 'financials' ? financialPeriod : period);
+  let batchDetail = $derived(section === 'batches' && parts[3] ? farm.entries.find((entry) => entry.id === parts[3] && entry.kind === 'batch' && entry.product === product?.id) : undefined);
+  let valid = $derived(product ? ['overview', 'sales', 'credit-sales', 'production', 'expenses', 'batches', 'financials'].includes(section) && (parts.length <= 3 || (parts.length === 4 && section === 'batches' && (!!batchDetail || !ready))) : parts.length <= 1 && ['overview', 'sales', 'credit-sales', 'production', 'expenses', 'settings', 'financials'].includes(section));
+  let title = $derived(!valid ? 'Page unavailable' : batchDetail?.label ?? product?.name ?? ({ overview: 'Farm dashboard', sales: 'Sales', 'credit-sales': 'Credit Sales', production: 'Production', expenses: 'Expenses', settings: 'Settings', financials: 'Financials' }[section] ?? 'Farm dashboard'));
+  let today = $derived(dateKey());
+  let dateStart = $derived(reportPeriod === 'custom' ? customStart : reportPeriod === 'all' ? '' : dateKey(new Date(Date.now() - (Number(reportPeriod) - 1) * 86_400_000)));
+  let dateEnd = $derived(reportPeriod === 'custom' && customEnd ? customEnd : today);
+  let scoped = $derived(farm.entries.filter((entry) => product ? entry.product === product.id : !productFilter || entry.product === productFilter));
+  let inPeriod = $derived(scoped.filter((entry) => entry.date >= dateStart && entry.date <= dateEnd));
+  let sales = $derived(inPeriod.filter((entry) => entry.kind === 'sale'));
+  let creditSales = $derived(sales.filter((entry) => entry.paymentType === 'credit'));
+  let unpricedCredit = $derived(creditSales.filter((entry) => amount(entry) === 0).length);
+  let collectedSales = $derived(cashReceipts(scoped, dateStart, dateEnd));
+  let expenses = $derived(inPeriod.filter((entry) => entry.kind === 'expense'));
+  let production = $derived(inPeriod.filter((entry) => entry.kind === 'production'));
+  let revenue = $derived(sum(collectedSales, amount));
+  let spending = $derived(sum(expenses, amount));
+  let batches = $derived(scoped.filter((entry) => entry.kind === 'batch'));
+  let batchEntries = $derived(batchDetail ? scoped.filter((entry) => entry.batch === batchDetail?.id) : []);
+  let totals = $derived(batchTotals(batchEntries));
+  let mushroomInventory = $derived(mushroomStock(farm.entries));
+  let entryIndex = $derived(new Map(farm.entries.map((entry) => [entry.id, entry])));
+  let batchList = $derived(section === 'batches' && !batchDetail);
+  let datedRows = $derived(section === 'sales' || section === 'financials' ? scoped.filter((entry) => {
+    const date = tableDate(entry);
+    return date >= dateStart && date <= dateEnd;
+  }) : inPeriod);
+  let rows = $derived((batchDetail ? batchEntries : batchList ? batches : datedRows.filter((entry) =>
+    section === 'overview' ? entry.kind !== 'batch' : sections[section]?.includes(entry.kind)))
+    .filter((entry) => (!batchFilter || entry.batch === batchFilter || entry.id === batchFilter) &&
+      (section !== 'credit-sales' || entry.paymentType === 'credit') &&
+      (section !== 'financials' || entry.kind !== 'sale' || receiptDate(entry) !== null) &&
+      (section !== 'sales' || saleFilter === 'all' || (entry.paymentType ?? 'cash') === saleFilter) &&
+      [entry.label, entry.notes, findProduct(entry.product).name, entryIndex.get(entry.batch)?.label ?? '']
+        .some((value) => value.toLocaleLowerCase().includes(recordQuery.trim().toLocaleLowerCase())))
+    .slice().sort((a, b) => sortDirection === 'newest' ? tableDate(b).localeCompare(tableDate(a)) : tableDate(a).localeCompare(tableDate(b))));
+  let pageStart = $derived(Math.min(tablePage, Math.max(0, Math.ceil(rows.length / PAGE_SIZE) - 1)) * PAGE_SIZE);
+  let visibleRows = $derived(rows.slice(pageStart, pageStart + PAGE_SIZE));
+  let salesChart = $derived(salesReport(section === 'credit-sales' || saleFilter === 'credit' ? creditSales : collectedSales, salesInterval));
+  let outputChart = $derived(mushroomOutputReport(inPeriod, outputInterval));
+  let outputProduct = $derived(findProduct(product?.id ?? (productFilter as ProductId || 'mushrooms')));
+  let otherOutput = $derived(outputProduct.id === 'mushrooms' ? [] : otherOutputReport(inPeriod, outputProduct.id, outputInterval));
+  let financials = $derived(financialReport([...collectedSales, ...expenses], financeInterval));
+  let selectedProduct = $derived(form ? findProduct(form.product) : null);
+  let projectedStock = $derived(form?.product === 'mushrooms' && (form.kind === 'sale' || form.kind === 'spoilage' || isNonSaleUse(form.kind))
+    ? mushroomStock([...farm.entries.filter((entry) => entry.id !== form?.id), {
+      ...form, quantity: form.quantity || 0, grams: form.grams || 0
+    }]).available : null);
+  let batchOptions = $derived(farm.entries.filter((entry) => entry.kind === 'batch' && entry.product === form?.product));
+  let requiresBatch = $derived(!!form && (form.kind === 'production' || form.kind === 'growth' ||
+    (form.product === 'chicks' && form.kind === 'sale' && (!form.id || !!form.batch))));
+  let points = $derived(makeChart(chartMode === 'sales' ? collectedSales : expenses, dateStart, dateEnd));
+  let chartMax = $derived(Math.max(10, Math.ceil(Math.max(...points.map((point) => point.total)) / 40) * 40));
+
+  onMount(() => {
+    try {
+      if (data.local) farm = loadFarm(data.accountId);
+      canImportLegacy = !data.local && revision === 0 && Boolean(previousBrowserRecords());
+    } catch {
+      if (data.local) storageError = 'Your saved farm could not be opened. Reload before entering records.';
+    }
+    ready = true;
+    function syncStorage(event: StorageEvent) {
+      if (!data.local || event.key !== farmStorageKey(data.accountId)) return;
+      try {
+        farm = loadFarm(data.accountId);
+        canImportLegacy = false;
+      } catch {
+        storageError = 'Saved records could not be refreshed. Reload before making changes.';
+      }
+    }
+    window.addEventListener('storage', syncStorage);
+    return () => window.removeEventListener('storage', syncStorage);
+  });
+
+  $effect(() => {
+    const snapshot = data.snapshot;
+    if (snapshot && snapshot.revision > revision && !saving && !form && !restoreCandidate) {
+      farm = snapshot.farm;
+      revision = snapshot.revision;
+      canImportLegacy = false;
+      tablePage = 0;
+    }
+  });
+
+  $effect(() => {
+    page.url.pathname;
+    mobileNav = false;
+    productFilter = '';
+    batchFilter = '';
+    recordQuery = '';
+    saleFilter = 'all';
+    tablePage = 0;
+  });
+
+  function formatMoney(value: number) {
+    return new Intl.NumberFormat('en-US', { style: 'currency', currency: farm.currency, maximumFractionDigits: 2 }).format(value);
+  }
+
+  function formatNumber(value: number) {
+    return new Intl.NumberFormat('en', { maximumFractionDigits: 3 }).format(value);
+  }
+
+  const formatWeight = (value: number) => formatNumber(value) + ' kg';
+  function tableDate(entry: Entry) {
+    return section === 'sales' || section === 'financials' ? receiptDate(entry) ?? entry.date : entry.date;
+  }
+
+  function shortDate(value: string) {
+    return new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', timeZone: 'UTC' }).format(new Date(value + 'T12:00:00Z'));
+  }
+
+  function makeChart(entries: Entry[], start: string, end: string) {
+    const first = start && start <= end ? start : entries.reduce((earliest, entry) => entry.date < earliest ? entry.date : earliest, end);
+    const oneDay = 86_400_000;
+    const firstTime = Date.parse(first);
+    const span = Math.max(1, (Date.parse(end) - firstTime) / oneDay + 1);
+    const count = Math.min(12, span);
+    return Array.from({ length: count }, (_, index) => {
+      const from = new Date(firstTime + Math.floor(index * span / count) * oneDay).toISOString().slice(0, 10);
+      const until = new Date(firstTime + Math.floor((index + 1) * span / count) * oneDay).toISOString().slice(0, 10);
+      return { label: shortDate(from), total: sum(entries.filter((entry) => entry.date >= from && entry.date < until), amount) };
+    });
+  }
+
+  function download(name: string, contents: string, type: string) {
+    const url = URL.createObjectURL(new Blob([contents], { type }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = name;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  async function inspectBackup(event: Event) {
+    const input = event.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    input.value = '';
+    restoreCandidate = null;
+    restoreError = '';
+    if (!file) return;
+    try {
+      if (file.size > 10_000_000) throw new Error('Choose a backup under 10 MB.');
+      restoreCandidate = readBackup(await file.text());
+    } catch (error) {
+      restoreError = error instanceof SyntaxError ? 'This file is not valid JSON.' :
+        error instanceof Error ? error.message : 'The backup could not be read.';
+    }
+  }
+
+  async function restoreBackup() {
+    if (restoreCandidate && await persist(restoreCandidate, 'Restoring backup', 'Backup restored.')) {
+      restoreCandidate = null;
+      tablePage = 0;
+    }
+  }
+
+  $effect(() => {
+    if (feedback && feedbackDialog && !feedbackDialog.open) feedbackDialog.showModal();
+    else if (!feedback && feedbackDialog?.open) feedbackDialog.close();
+  });
+
+  function confirmAction(title: string, message: string, action: string, run: () => void) {
+    feedbackAction = run;
+    feedback = { phase: 'confirm', title, message, action };
+  }
+
+  async function persist(next: Farm, progress: string, success: string) {
+    if (saving) return false;
+    if (storageError) {
+      feedback = { phase: 'error', title: 'Could not save changes', message: storageError };
+      return false;
+    }
+    saveError = '';
+    feedback = { phase: 'progress', title: progress, message: 'Please wait while Imla saves your changes.' };
+    saving = true;
+    try {
+      if (data.local) {
+        saveFarm(data.accountId, next);
+      } else {
+        const response = await fetch('/api/farm', {
+          method: 'PUT',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ revision, farm: next })
+        });
+        const result = await response.json();
+        if (!response.ok) {
+          saveError = result.message || 'Imla could not save your changes.';
+          feedback = { phase: 'error', title: 'Could not save changes', message: saveError };
+          return false;
+        }
+        revision = result.revision;
+      }
+      farm = next;
+      canImportLegacy = false;
+      feedback = { phase: 'success', title: success, message: '' };
+      return true;
+    } catch {
+      saveError = data.local ? 'The change could not be saved. Check browser storage and reload.' :
+        'Imla could not confirm the save. Check your connection and refresh before retrying.';
+      feedback = { phase: 'error', title: 'Could not save changes', message: saveError };
+      return false;
+    } finally {
+      saving = false;
+    }
+  }
+
+  function previousBrowserRecords() {
+    return localStorage.getItem(farmStorageKey(data.accountId)) ?? localStorage.getItem(legacyFarmKey);
+  }
+
+  async function importLegacyFarm() {
+    try {
+      const stored = previousBrowserRecords();
+      if (!stored || revision !== 0) {
+        canImportLegacy = false;
+        return;
+      }
+      const original = validateFarm(JSON.parse(stored));
+      await persist(original, 'Copying browser records', 'Previous browser records copied.');
+    } catch {
+      saveError = 'The previous browser records could not be opened.';
+      feedback = { phase: 'error', title: 'Could not copy records', message: saveError };
+    }
+  }
+
+  function readDefaults(id: ProductId) {
+    const settings = farm.defaults[id];
+    defaultPrice = settings?.price ?? 0;
+    defaultGrams = settings?.grams ?? 200;
+    defaultUnit = settings?.unit ?? findProduct(id).saleUnit;
+  }
+
+  $effect(() => {
+    if (ready) readDefaults(settingsProduct);
+  });
+
+  $effect(() => {
+    defaultCurrency = farm.currency;
+  });
+
+  function applyProductDefaults(entry: Entry) {
+    const settings = farm.defaults[entry.product];
+    entry.batch = '';
+    entry.rate = entry.kind === 'sale' ? settings?.price ?? 0 : 0;
+    entry.grams = (entry.kind === 'sale' || isNonSaleUse(entry.kind)) && entry.product === 'mushrooms' ? settings?.grams ?? 200 : 0;
+    entry.unit = entry.kind === 'sale' ? settings?.unit ?? findProduct(entry.product).saleUnit :
+      isNonSaleUse(entry.kind) ? 'punnet' : undefined;
+  }
+
+  async function openForm(kind: Kind, existing?: Entry, parent?: Entry) {
+    if (!ready || saving || dialog.open) return;
+    const entry: Entry = existing ? { ...existing } : {
+      id: '', kind, product: isNonSaleUse(kind) ? 'mushrooms' : parent?.product ?? product?.id ?? (productFilter as ProductId || 'mushrooms'), date: today,
+      label: '', quantity: 1, rate: 0, grams: 0, batch: '', notes: ''
+    };
+    if (!existing) {
+      applyProductDefaults(entry);
+      if (parent) entry.batch = parent.id;
+      if (kind === 'production' && entry.product === 'mushrooms') entry.label = 'Mushroom harvest';
+      if (kind === 'spoilage') entry.label = 'Mushroom spoilage';
+      if (isNonSaleUse(kind)) entry.label = kind === 'sample' ? 'Mushroom samples' : 'Mushrooms for home';
+      if (kind === 'sale' && (product || productFilter)) entry.label = findProduct(entry.product).name + ' sale';
+    }
+    if (kind === 'sale') entry.paymentType ??= !existing && section === 'credit-sales' ? 'credit' : 'cash';
+    form = entry;
+    recordingPayment = false;
+    formError = '';
+    await tick();
+    dialog.showModal();
+  }
+
+  function closeForm() {
+    dialog.close();
+    form = null;
+  }
+
+  function startPayment() {
+    const sale = form && entryIndex.get(form.id);
+    if (!sale || sale.paymentType !== 'credit') return;
+    paymentDate = today;
+    paymentRate = amount(sale) > 0 ? sale.rate : farm.defaults[sale.product]?.price ?? 0;
+    formError = '';
+    recordingPayment = true;
+  }
+
+  async function recordPayment(event: SubmitEvent) {
+    event.preventDefault();
+    const sale = form && entryIndex.get(form.id);
+    if (!sale || sale.paymentType !== 'credit') return;
+    if (!paymentDate || paymentDate < sale.date || paymentDate > today) {
+      formError = 'Choose a payment date from the sale date through today.';
+      return;
+    }
+    const settled: Entry = { ...sale, rate: amount(sale) > 0 ? sale.rate : paymentRate, paymentType: 'cash', paidOn: paymentDate };
+    if (!Number.isFinite(settled.rate) || amount(settled) <= 0) {
+      formError = 'Enter the agreed unit price before recording payment.';
+      feedback = { phase: 'error', title: 'Payment amount required', message: formError };
+      return;
+    }
+    if (await persist({ ...farm, entries: farm.entries.map((entry) => entry.id === sale.id ? settled : entry) },
+      'Recording payment', 'Payment recorded. The sale is now in Cash Sales.')) {
+      tablePage = 0;
+      closeForm();
+    } else formError = saveError || storageError;
+  }
+
+  function submitEntry(event: SubmitEvent) {
+    event.preventDefault();
+    if (!form) return;
+    const entry = { ...form, label: form.label.trim(), notes: form.notes.trim(), unit: form.unit?.trim(),
+      rate: form.kind === 'sale' ? form.rate ?? 0 : form.rate };
+    if (!entry.label || (entry.kind === 'sale' && !entry.unit)) {
+      formError = 'Enter a name and any required unit.';
+      return;
+    }
+    const parent = entryIndex.get(entry.batch);
+    if (entry.paidOn && entry.date > entry.paidOn) {
+      formError = 'The sale date must be on or before its payment date.';
+      return;
+    }
+    if ((requiresBatch && !parent) || (entry.batch && (parent?.kind !== 'batch' || parent.product !== entry.product))) {
+      formError = 'Choose a batch for this product.';
+      return;
+    }
+    if (parent && entry.kind !== 'expense' && entry.date < parent.date) {
+      formError = 'Choose a date on or after the batch start date.';
+      return;
+    }
+    if (entry.kind === 'batch' && farm.entries.some((item) => item.batch === entry.id && item.kind !== 'expense' && item.date < entry.date)) {
+      formError = 'A linked record predates this start date.';
+      return;
+    }
+    if (entry.kind === 'sale' && entry.rate === 0) {
+      confirmAction('Save this sale at zero?', 'The unit price is blank or zero. This sale will reduce stock and have a total of ' +
+        formatMoney(0) + '.', 'Save at zero', () => { void saveEntry(entry); });
+      return;
+    }
+    void saveEntry(entry);
+  }
+
+  async function saveEntry(entry: Entry) {
+    const editing = !!entry.id;
+    if (!editing) entry.id = crypto.randomUUID();
+    const entries = editing
+      ? farm.entries.map((item) => item.id === entry.id ? entry : item)
+      : [...farm.entries, entry];
+    if (await persist({ ...farm, entries }, editing ? 'Updating record' : 'Creating record', kinds[entry.kind].label + ' saved.')) {
+      tablePage = 0;
+      closeForm();
+    } else formError = saveError || storageError;
+  }
+
+  async function deleteEntry() {
+    if (!form) return;
+    if (farm.entries.some((entry) => entry.batch === form?.id)) {
+      formError = 'Move or remove the records linked to this batch first.';
+      feedback = { phase: 'error', title: 'Could not delete batch', message: formError };
+      return;
+    }
+    if (await persist({ ...farm, entries: farm.entries.filter((entry) => entry.id !== form?.id) }, 'Deleting record', 'Record deleted.')) {
+      tablePage = 0;
+      closeForm();
+    } else formError = saveError || storageError;
+  }
+
+  function rowValue(entry: Entry) {
+    if (entry.kind === 'sale' || entry.kind === 'expense') return formatMoney(amount(entry));
+    if (entry.kind === 'batch') return '';
+    if (isNonSaleUse(entry.kind)) return formatWeight(entry.quantity * entry.grams / 1000);
+    return formatNumber(entry.quantity) + ' ' + (entry.kind === 'growth' ? 'kg avg.' : findProduct(entry.product).unit);
+  }
+
+  function recordDetail(entry: Entry) {
+    if (entry.kind === 'sale' || isNonSaleUse(entry.kind)) return formatNumber(entry.quantity) + ' × ' + (entry.grams ? entry.grams + ' g ' : '') + (entry.unit ?? findProduct(entry.product).saleUnit) +
+      (entry.kind === 'sale' ? (entry.paymentType === 'credit' ? ' · Credit' : ' · Cash') : '');
+    if (entry.batch) return entryIndex.get(entry.batch)?.label ?? '';
+    return '';
+  }
+</script>
+
+<svelte:head>
+  <title>{title} · Fieldbook</title>
+  <meta name="description" content="Track farm sales, expenses, growing batches and production in Fieldbook." />
+</svelte:head>
+
+{#if mobileNav}<button class="scrim" aria-label="Close navigation" onclick={() => mobileNav = false}></button>{/if}
+<aside id="farm-navigation" class:mobile-open={mobileNav} class="sidebar" aria-label="Farm navigation">
+  <Brand />
+  <div class="nav-content">
+    <p class="nav-label">WORKSPACE</p>
+    {#each navigation as item}
+      <a href={item.path} class:current={valid && page.url.pathname === item.path} aria-current={page.url.pathname === item.path ? 'page' : undefined}><item.icon size={18} />{item.title}</a>
+    {/each}
+    <p class="nav-label product-label">FARM PRODUCTS</p>
+    {#each products as item}
+      {@const Icon = productIcons[item.id]}
+      <a href={'/products/' + item.id} class:current={product?.id === item.id}><span class={'nav-product ' + item.color}><Icon size={15} /></span>{item.name}</a>
+    {/each}
+  </div>
+  <div class="sidebar-footer">
+    <a href="/settings" class:current={section === 'settings'}><Settings size={18} /> Settings</a>
+    {#if !data.local}<form method="POST" action="/auth/sign-out"><button class="sign-out" type="submit"><LogOut size={18} /> Sign out</button></form>{/if}
+    <div class="workspace"><span class="avatar"><Leaf size={17} /></span><div><strong>My farm</strong><small>Personal workspace</small></div></div>
+  </div>
+</aside>
+
+<div class="shell">
+  <header class="topbar">
+    <div class="breadcrumbs"><button class="icon-button menu" aria-label="Open navigation" aria-expanded={mobileNav} aria-controls="farm-navigation" onclick={() => mobileNav = true}><Menu size={22} /></button><span>Workspace</span><ChevronRight size={14} /><strong>{product ? 'Farm products' : title}</strong>{#if product}<ChevronRight size={14} /><strong>{product.name}</strong>{/if}</div>
+    <div class="top-actions"><span class="mode"><i></i>{data.local ? 'Local storage' : 'Supabase storage'}</span></div>
+  </header>
+
+  <main>
+    {#if storageError}<div class="alert" role="alert">{storageError}</div>{/if}
+    {#if saveError && !form}<div class="alert" role="alert">{saveError}</div>{/if}
+    <div class="intro">
+      <div>
+        <p class="eyebrow"><Leaf size={14} /> {product ? 'PRODUCT WORKSPACE' : 'FARM WORKSPACE'}</p>
+        <h1>{title}</h1>
+        <p>{!valid ? 'Choose a workspace from the navigation.' : batchDetail ? 'Started ' + shortDate(batchDetail.date) + ' ' + batchDetail.date.slice(0, 4) : section === 'financials' ? 'Compare recorded sales income with expenses and track breakeven.' : section === 'credit-sales' ? 'Review sales made on credit for the selected dates.' : product ? 'Manage growing batches, production, sales, and expenses.' : ({ overview: 'Your production, sales, and expenses in one place.', sales: 'Track what you sell across all your farm products.', production: 'Review batches, harvests, hatches, and growth records.', expenses: 'Track inputs and operating costs by farm product.', settings: 'Manage sale defaults and back up your farm records.' }[section])}</p>
+      </div>
+      {#if valid && section !== 'settings'}
+        <div class="intro-actions">
+          {#if section !== 'batches'}<label class="filter date"><CalendarDays size={16} /><select aria-label="Date range" value={reportPeriod} onchange={(event) => {
+            if (section === 'financials') financialPeriod = event.currentTarget.value;
+            else period = event.currentTarget.value;
+            tablePage = 0;
+          }}><option value="30">Last 30 days</option><option value="7">Last 7 days</option><option value="90">Last 90 days</option><option value="all">All time</option><option value="custom">Custom dates</option></select><ChevronDown size={14} /></label>{/if}
+          {#if batchDetail}
+            <button class="quiet" onclick={() => openForm('expense', undefined, batchDetail)}><Plus size={17} /> Add expense</button>
+            {#if product?.id === 'broilers'}<button class="quiet" onclick={() => openForm('growth', undefined, batchDetail)}><Plus size={17} /> Growth check</button>{/if}
+            <button class="primary" onclick={() => openForm('production', undefined, batchDetail)}><Plus size={18} /> {product?.id === 'mushrooms' ? 'Record harvest' : 'Record production'}</button>
+          {:else if section === 'financials'}
+            {#if !product}<label class="filter"><select aria-label="Financial product" value={productFilter} onchange={(event) => { productFilter = event.currentTarget.value; batchFilter = ''; tablePage = 0; }}><option value="">All products</option>{#each products as item}<option value={item.id}>{item.name}</option>{/each}</select><ChevronDown size={14} /></label>{/if}
+          {:else}
+            <button class="primary" onclick={() => openForm(section === 'expenses' ? 'expense' : section === 'production' ? 'production' : section === 'batches' ? 'batch' : 'sale')}><Plus size={18} />{section === 'expenses' ? 'Add expense' : section === 'production' ? (product?.id === 'mushrooms' ? 'Record harvest' : 'Add production') : section === 'batches' ? 'New batch' : section === 'credit-sales' ? 'Record credit sale' : 'Record sale'}</button>
+          {/if}
+        </div>
+      {/if}
+    </div>
+
+    {#if valid && product}
+      <nav class="tabs" aria-label="Product sections">
+        {#each [['overview','Overview'],['sales','Sales'],['credit-sales','Credit Sales'],['expenses','Expenses'],['production','Production'],['batches','Batches'],['financials','Financials']] as [key, label]}
+          <a class:tab-active={section === key} aria-current={section === key ? 'page' : undefined} href={'/products/' + product.id + (key === 'overview' ? '' : '/' + key)}>{label}</a>
+        {/each}
+      </nav>
+    {/if}
+
+    {#if valid && reportPeriod === 'custom' && section !== 'batches' && section !== 'settings'}
+      <div class="custom-range">
+        <label>From <input type="date" aria-label="From date" max={customEnd || today} bind:value={customStart} oninput={() => tablePage = 0} /></label>
+        <label>To <input type="date" aria-label="To date" min={customStart || undefined} max={today} bind:value={customEnd} oninput={() => tablePage = 0} /></label>
+      </div>
+    {/if}
+
+    {#if valid && batchDetail}
+      {@const detail = batchDetail}
+      <div class="batch-links"><a href={'/products/' + detail.product + '/batches'}><ChevronLeft size={16} /> All batches</a><button class="quiet" onclick={() => openForm('batch', detail)}>Edit batch</button></div>
+      {#if detail.notes}<p class="batch-notes">{detail.notes}</p>{/if}
+      {#if detail.product === 'chicks'}
+        <p class="batch-notes">Breeding hens <strong>{detail.hens ?? '—'}</strong> · Breeding cocks <strong>{detail.cocks ?? '—'}</strong> · Eggs set <strong>{detail.eggsSet ?? '—'}</strong></p>
+      {/if}
+      <div class="metrics batch-metrics">
+        {@render metric('Batch costs', formatMoney(totals.cost), 'Recorded inputs and expenses', Receipt, 'amber')}
+        {@render metric(product?.id === 'mushrooms' ? 'Harvested' : 'Production', formatNumber(totals.quantity) + ' ' + findProduct(detail.product).unit, 'Total recorded for this batch', Wheat, 'lime')}
+        {@render metric('Cost per ' + (findProduct(detail.product).unit === 'kg' ? 'kg' : 'bird'), totals.quantity ? formatMoney(totals.cost / totals.quantity) : '—', totals.quantity ? 'Batch costs divided by production' : 'Available after recording production', Wallet, 'sage')}
+      </div>
+    {/if}
+
+    {#if valid && product?.id === 'mushrooms' && (section === 'overview' || section === 'production')}
+      <section class="panel stock-panel">
+        <div class="panel-heading"><div><h2>Mushroom stock</h2><p>All-time harvests less sales, samples, home intake, and spoilage</p></div>
+          <div class="table-actions">
+            <button class="quiet" onclick={() => openForm('sample')}><Plus size={16} /> Record sample</button>
+            <button class="quiet" onclick={() => openForm('home')}><Plus size={16} /> Record home intake</button>
+            <button class="quiet" onclick={() => openForm('spoilage')}><Plus size={16} /> Record spoilage</button>
+          </div>
+        </div>
+        <dl class="stock-values">
+          <div class="stock-available"><dt><Package size={15} /> Available</dt><dd>{formatNumber(mushroomInventory.available)} kg</dd></div>
+          <div><dt>Harvested</dt><dd>{formatNumber(mushroomInventory.harvested)} kg</dd></div>
+          <div><dt>Sold</dt><dd>{formatNumber(mushroomInventory.sold)} kg</dd></div>
+          <div><dt>Samples</dt><dd>{formatWeight(mushroomInventory.samples)}</dd></div>
+          <div><dt>Home intake</dt><dd>{formatWeight(mushroomInventory.home)}</dd></div>
+          <div><dt>Spoilage</dt><dd>{formatNumber(mushroomInventory.spoiled)} kg</dd></div>
+        </dl>
+        {#if mushroomInventory.available < 0}<p class="alert">Recorded outgoing weight exceeds recorded harvests. Check for missing or incorrect weights.</p>{/if}
+      </section>
+    {/if}
+
+    {#if valid && (section === 'sales' || section === 'credit-sales')}
+      {@const showingCredit = section === 'credit-sales' || saleFilter === 'credit'}
+      <ReportChart title={section === 'credit-sales' ? 'Credit sales totals' : 'Sales totals'}
+        description={showingCredit ? formatMoney(sum(creditSales, amount)) + ' in open credit sales for the selected dates.' +
+          (unpricedCredit ? ' ' + unpricedCredit + (unpricedCredit === 1 ? ' sale has' : ' sales have') + ' a zero total.' : '') :
+          'Cash received by period. Credit payments count on the day they are received.'}
+        rows={salesChart} labels={[showingCredit ? 'Open credit sales' : 'Cash received']} bind:interval={salesInterval} format={formatMoney} />
+    {/if}
+
+    {#if valid && section === 'production'}
+      {#if outputProduct.id === 'mushrooms'}
+        <ReportChart title="Mushroom output and stock used" description="Harvested weight beside the combined weight sold, sampled, taken home, or spoiled. Outgoing weight is recorded on the date it leaves stock."
+          rows={outputChart} labels={['Harvested', 'Sold', 'Samples', 'Home intake', 'Spoilage']}
+          bind:interval={outputInterval} format={formatWeight} stacked showTable />
+      {:else}
+        <ReportChart title={outputProduct.name + ' output and sales'} description={outputProduct.id === 'covo'
+          ? 'Harvest weight and sales recorded in kilograms. Bunches remain in Sales records.'
+          : 'Production and sales recorded as individual birds.'}
+          rows={otherOutput} labels={['Produced', 'Sold']} bind:interval={outputInterval}
+          format={(value) => formatNumber(value) + ' ' + outputProduct.unit} showTable />
+      {/if}
+    {/if}
+
+    {#if valid && section === 'financials'}
+      <div class="metrics">
+        {@render metric('Sales income', formatMoney(financials.income), 'Cash sales and credit payments received', Wallet, 'sage')}
+        {@render metric('Recorded costs', formatMoney(financials.costs), 'Expenses in this date range', Receipt, 'amber')}
+        {@render metric(financials.net < 0 ? 'Net loss' : 'Net result', formatMoney(financials.net), 'Sales income less recorded costs', ChartNoAxesCombined, 'lime')}
+        {@render metric('Breakeven', financials.costs === 0 ? 'No costs yet' : financials.net < 0 ? formatMoney(-financials.net) + ' to go' : 'Reached',
+          financials.breakeven ? 'First reached ' + shortDate(financials.breakeven) + ' ' + financials.breakeven.slice(0, 4) : 'Based on recorded activity in this range', Wallet, 'sage')}
+      </div>
+      <ReportChart title="Cumulative income and costs" description="Both totals start at zero for the selected date range. Breakeven is reached when recorded sales income covers recorded costs."
+        rows={financials.rows} labels={['Cumulative income', 'Cumulative costs']} bind:interval={financeInterval} format={formatMoney} showTable />
+    {/if}
+
+    {#if valid && section === 'overview'}
+      <div class="metrics">
+        {@render metric('Sales revenue', formatMoney(revenue), collectedSales.length + ' sales with cash received', Wallet, 'sage')}
+        {@render metric('Total expenses', formatMoney(spending), expenses.length + ' expenses recorded', Receipt, 'amber')}
+        {@render metric('Net result', formatMoney(revenue - spending), 'Revenue less recorded expenses', ChartNoAxesCombined, 'lime')}
+        {@render metric(product?.id === 'mushrooms' ? 'Harvested' : 'Production', product ? formatNumber(sum(production, (entry) => entry.quantity)) + ' ' + product.unit : String(production.length), product ? production.length + ' production records' : 'Production records', Wheat, 'rose')}
+      </div>
+      <div class="overview-grid">
+        <section class="panel chart-panel">
+          <div class="panel-heading"><div><h2>Financial activity</h2><p>Recorded {chartMode} over the selected period</p></div><div class="segment" aria-label="Chart series"><button class:selected={chartMode === 'sales'} aria-pressed={chartMode === 'sales'} onclick={() => chartMode = 'sales'}>Sales</button><button class:selected={chartMode === 'expenses'} aria-pressed={chartMode === 'expenses'} onclick={() => chartMode = 'expenses'}>Expenses</button></div></div>
+          <div class="chart-total">{formatMoney(chartMode === 'sales' ? revenue : spending)}</div>
+          <div class="chart" role="group" aria-label={chartMode + ' by date interval'}>
+            <div class="scale" aria-hidden="true">{#each [1, .75, .5, .25, 0] as fraction}<span>{formatMoney(chartMax * fraction).replace(/\.00$/, '')}</span>{/each}</div>
+            <div class="chart-body">
+              <div class="plot">
+                <div class="gridlines" aria-hidden="true">{#each [1, 2, 3, 4, 5] as _}<span></span>{/each}</div>
+                {#each points as point}<div class="bar-column"><div class="bar" role="img" aria-label={point.label + ', ' + formatMoney(point.total)} title={point.label + ' · ' + formatMoney(point.total)} style:height={point.total ? (point.total / chartMax * 100) + '%' : '2px'}></div></div>{/each}
+              </div>
+              <div class="chart-dates" aria-hidden="true">{#each points as point, index}<span>{index % 2 === 0 || index === points.length - 1 ? point.label : ''}</span>{/each}</div>
+            </div>
+          </div>
+        </section>
+        <section class="panel quick">
+          <div class="panel-heading"><div><h2>Quick actions</h2><p>Update your farm records</p></div></div>
+          {#each [['production','Record production','Harvests and hatches'],['expense','Add expense','Inputs and operating costs'],['batch','Start a batch','Planting, growing, or flock'],['sale','Record sale','Quantities and prices']] as [kind, label, description]}
+            {@const action = kinds[kind as Kind]}
+            <button onclick={() => openForm(kind as Kind)}><span class={'tile ' + action.color}><action.icon size={17} /></span><span><strong>{label}</strong><small>{description}</small></span><ChevronRight size={16} /></button>
+          {/each}
+        </section>
+      </div>
+      {#if !product}
+        <section class="farm-products">
+          <div class="section-heading"><h2>Farm products</h2><span>{products.length} products</span></div>
+          <div class="product-grid">
+            {#each products as item}
+              {@const Icon = productIcons[item.id]}
+              <a class="product-card" href={'/products/' + item.id}><span class={'tile ' + item.color}><Icon size={19} /></span><span><strong>{item.name}</strong><small>{formatMoney(sum(collectedSales.filter((entry) => entry.product === item.id), amount))} cash received</small><small>{formatNumber(sum(production.filter((entry) => entry.product === item.id), (entry) => entry.quantity))} {item.unit} recorded</small></span><ArrowUpRight size={16} /></a>
+            {/each}
+          </div>
+        </section>
+      {:else if product.id === 'mushrooms'}
+        <section class="panel overview-note"><span class="tile sage"><ShoppingBasket size={18} /></span><div><h2>Mushroom sales by weight</h2><p>{formatNumber(sum(sales, (entry) => entry.quantity * entry.grams / 1000))} kg sold across {formatNumber(sum(sales, (entry) => entry.quantity))} punnets in this period.</p></div></section>
+      {/if}
+    {/if}
+
+    {#if valid && section === 'settings'}
+      {#if canImportLegacy}
+        <section class="panel settings-panel import-panel">
+          <h2>Previous browser workspace</h2>
+          <p class="muted">Records from before sign-in was added are available on this browser. Copy them into the current account if they belong to you.</p>
+          <button class="quiet" disabled={saving} onclick={importLegacyFarm}>Copy previous records</button>
+        </section>
+      {/if}
+      <section class="panel settings-panel">
+        <h2>Sale defaults</h2><p class="muted">Saved defaults apply to new sales. You can change the price or pack size when recording each sale.</p>
+        <form onsubmit={async (event) => {
+          event.preventDefault();
+          if (defaultUnit.trim()) await persist({ ...farm, currency: defaultCurrency, defaults: { ...farm.defaults, [settingsProduct]: { price: defaultPrice, grams: defaultGrams, unit: defaultUnit.trim() } } }, 'Saving settings', 'Settings saved.');
+        }}>
+          <div class="fields">
+            <label>Product<select bind:value={settingsProduct}>{#each products as item}<option value={item.id}>{item.name}</option>{/each}</select></label>
+            <label>Farm currency<select bind:value={defaultCurrency} disabled={farm.entries.some((item) => item.kind === 'sale' || item.kind === 'expense')}><option value="USD">USD</option><option value="ZWG">ZWG</option><option value="ZAR">ZAR</option></select></label>
+            <label>Default price<input type="number" required min="0" step="0.01" bind:value={defaultPrice} /></label>
+            {#if settingsProduct === 'mushrooms'}<label>Punnet size (g)<input type="number" required min="1" step="1" bind:value={defaultGrams} /></label>
+            {:else}<label>Sale unit<input required maxlength="30" bind:value={defaultUnit} /></label>{/if}
+          </div>
+          {#if farm.entries.some((item) => item.kind === 'sale' || item.kind === 'expense')}<p class="muted">Currency is locked while sales or expenses exist.</p>{/if}
+          <button class="primary" disabled={!ready || saving}>Save settings</button>
+        </form>
+      </section>
+      <section class="panel settings-panel backup-panel">
+        <h2>Backup and export</h2>
+        <p class="muted">Download a backup to keep your records, settings, and batch links. CSV is for working with records in a spreadsheet.</p>
+        <div class="backup-actions">
+          <button class="primary" disabled={!ready || !!storageError} onclick={() => download('imla-' + today + '.json', makeBackup(farm), 'application/json')}><Download size={16} /> Download backup</button>
+          <button class="quiet" disabled={!ready || !farm.entries.length} onclick={() => download('imla-records-' + today + '.csv', recordsCsv(farm.entries, farm.entries, farm.currency), 'text/csv;charset=utf-8')}><Download size={16} /> Export all CSV</button>
+        </div>
+        <label class="restore-input">Restore an Imla backup <input type="file" accept=".json,application/json" onchange={inspectBackup} disabled={!ready || !!storageError} /></label>
+        {#if restoreError}<p class="alert" role="alert">{restoreError}</p>{/if}
+        {#if restoreCandidate}
+          <div class="restore-review">
+            <p>This backup contains {restoreCandidate.entries.length} records in {restoreCandidate.currency}. Restoring it will replace the current {farm.entries.length} records and settings.</p>
+            <button class="quiet" onclick={() => restoreCandidate = null}>Cancel</button>
+            <button class="danger" disabled={saving} onclick={restoreBackup}>Replace with backup</button>
+          </div>
+        {/if}
+      </section>
+    {:else if valid}
+      <section class="panel activity">
+        <div class="panel-heading">
+          <div><h2>{batchDetail ? 'Batch history' : section === 'overview' ? 'Recent activity' : batchList ? 'Batch records' : section === 'credit-sales' ? 'Credit sales records' : title === product?.name ? (section[0].toUpperCase() + section.slice(1)) + ' records' : title + ' records'}</h2><p>{rows.length} records</p></div>
+          <div class="table-actions">
+            {#if section === 'production'}<button class="quiet" onclick={() => openForm('batch')}><Plus size={16} /> Batch</button><button class="quiet" onclick={() => openForm('growth')}><Plus size={16} /> Growth check</button>{/if}
+            <button class="quiet" disabled={!rows.length} onclick={() => download('imla-' + section + '-' + today + '.csv', recordsCsv(rows, farm.entries, farm.currency), 'text/csv;charset=utf-8')}><Download size={16} /> Export CSV</button>
+          </div>
+        </div>
+        <div class="record-filters">
+          <label class="filter search"><Search size={16} /><input type="search" aria-label="Search records" placeholder="Search records" bind:value={recordQuery} oninput={() => tablePage = 0} /></label>
+          {#if section === 'sales'}<label class="filter"><select aria-label="Filter by payment type" value={saleFilter} onchange={(event) => {
+            saleFilter = event.currentTarget.value as typeof saleFilter;
+            tablePage = 0;
+          }}><option value="all">All sales</option><option value="cash">Cash Sales</option><option value="credit">Open credit sales</option></select><ChevronDown size={14} /></label>{/if}
+          {#if !product && section !== 'financials'}<label class="filter"><select aria-label="Filter by product" bind:value={productFilter} onchange={() => { batchFilter = ''; tablePage = 0; }}><option value="">All products</option>{#each products as item}<option value={item.id}>{item.name}</option>{/each}</select><ChevronDown size={14} /></label>{/if}
+          {#if !batchDetail && !batchList && batches.length}<label class="filter"><select aria-label="Filter by batch" bind:value={batchFilter} onchange={() => tablePage = 0}><option value="">All batches</option>{#each batches as batch}<option value={batch.id}>{batch.label}</option>{/each}</select><ChevronDown size={14} /></label>{/if}
+        </div>
+        {#if visibleRows.length}
+          <div class="table-scroll"><table>
+            <thead><tr><th scope="col">Record</th><th scope="col">{batchList ? 'Production' : 'Type'}</th><th scope="col"><button class="sort" onclick={() => { sortDirection = sortDirection === 'newest' ? 'oldest' : 'newest'; tablePage = 0; }}>Date <ChevronDown size={13} class={sortDirection === 'oldest' ? 'flipped' : ''} /></button></th><th scope="col">{batchList ? 'Batch costs' : 'Amount / quantity'}</th><th scope="col"><span class="sr-only">Open record</span></th></tr></thead>
+            <tbody>{#each visibleRows as entry (entry.id)}
+              {@const type = kinds[entry.kind]}
+              {@const batchSummary = batchList ? batchTotals(farm.entries.filter((item) => item.batch === entry.id)) : null}
+              <tr><td><div class="record-name"><span class={'tile compact ' + type.color}><type.icon size={15} /></span><span><strong>{entry.label}</strong><small>{findProduct(entry.product).name}{recordDetail(entry) ? ' · ' + recordDetail(entry) : ''}</small></span></div></td>
+              <td>{#if batchSummary}{formatNumber(batchSummary.quantity)} {findProduct(entry.product).unit}{:else}<span class={'type-tag ' + type.color}>{type.label}</span>{/if}</td>
+              <td>{shortDate(tableDate(entry))} {tableDate(entry).slice(0,4)}</td><td class="value">{batchSummary ? formatMoney(batchSummary.cost) : rowValue(entry)}</td>
+              <td>{#if entry.kind === 'batch'}<a class="icon-button" aria-label={'Open batch history for ' + entry.label} href={'/products/' + entry.product + '/batches/' + encodeURIComponent(entry.id)}><ChevronRight size={17} /></a>
+              {:else}<button class="icon-button" aria-label={'Open ' + entry.label} onclick={() => openForm(entry.kind, entry)}><ChevronRight size={17} /></button>{/if}</td></tr>
+            {/each}</tbody>
+          </table></div>
+          {#if rows.length > PAGE_SIZE}<div class="pagination"><span>{pageStart + 1}–{pageStart + visibleRows.length} of {rows.length}</span><button class="icon-button" aria-label="Previous page" disabled={pageStart === 0} onclick={() => tablePage = pageStart / PAGE_SIZE - 1}><ChevronLeft size={17} /></button><button class="icon-button" aria-label="Next page" disabled={pageStart + PAGE_SIZE >= rows.length} onclick={() => tablePage = pageStart / PAGE_SIZE + 1}><ChevronRight size={17} /></button></div>{/if}
+        {:else}
+          <div class="empty"><span class="tile sage"><ClipboardList size={21} /></span><strong>No records to show</strong><p>{batchDetail ? 'Record production or an expense to start this batch history.' : scoped.length ? 'Adjust your filters or add a record.' : 'Add your first record to start tracking farm activity.'}</p></div>
+        {/if}
+      </section>
+    {:else}<a class="quiet home-link" href="/">Back to dashboard <ArrowRight size={17} /></a>{/if}
+  </main>
+</div>
+
+<dialog bind:this={dialog} aria-labelledby="record-heading" oncancel={(event) => { if (saving) event.preventDefault(); }} onclose={() => form = null}>
+  {#if form && selectedProduct}
+    {@const savedSale = form.kind === 'sale' ? entryIndex.get(form.id) : undefined}
+    <div class="dialog-head"><div><p class="eyebrow">{selectedProduct.name}</p><h2 id="record-heading">{recordingPayment ? 'Record payment' : (form.id ? 'Edit ' : 'Add ') + (form.kind === 'production' && form.product === 'mushrooms' ? 'harvest' : kinds[form.kind].label.toLowerCase())}</h2></div><button class="icon-button" disabled={saving} onclick={closeForm} aria-label="Close form"><X size={21} /></button></div>
+    {#if recordingPayment && savedSale}
+      <form onsubmit={recordPayment}>
+        <p class="payment-copy">Record the full payment received for {savedSale.label}.</p>
+        <div class="fields">
+          <label>Payment date<input type="date" required min={savedSale.date} max={today} bind:value={paymentDate} /></label>
+          {#if amount(savedSale) === 0}<label>Price per {savedSale.unit || 'unit'} ({farm.currency})<input type="number" min="0" step="0.01" bind:value={paymentRate} /></label>{/if}
+        </div>
+        <div class="form-total"><span>Payment received</span><strong>{formatMoney(amount({ ...savedSale, rate: amount(savedSale) > 0 ? savedSale.rate : paymentRate || 0 }))}</strong></div>
+        {#if formError}<p class="alert" role="alert">{formError}</p>{/if}
+        <div class="dialog-actions">
+          <button type="button" class="quiet" disabled={saving} onclick={() => { recordingPayment = false; formError = ''; }}>Back to sale</button>
+          <button class="primary" disabled={saving}>Confirm payment</button>
+        </div>
+      </form>
+    {:else}
+    <form onsubmit={submitEntry}>
+      <div class="fields">
+        <label>Product<select value={form.product} disabled={!!form.id || !!product || form.kind === 'spoilage' || isNonSaleUse(form.kind)} onchange={(event) => {
+          if (form) {
+            form.product = event.currentTarget.value as ProductId;
+            applyProductDefaults(form);
+          }
+        }}>{#each products as item}<option value={item.id}>{item.name}</option>{/each}</select></label>
+        <label>{form.kind === 'batch' ? (form.product === 'covo' ? 'Planting date' : form.product === 'broilers' ? 'Hatch or arrival date' : 'Start date') : form.kind === 'production' && form.product === 'chicks' ? 'Hatch date' : 'Date'}<input type="date" required max={today} bind:value={form.date} /></label>
+        <label class="wide">{form.kind === 'batch' ? 'Batch name' : form.kind === 'expense' ? 'Item or expense name' : 'Record name'}<input required maxlength="100" bind:value={form.label} placeholder={form.kind === 'batch' ? 'e.g. Oyster batch 03' : form.kind === 'expense' ? 'e.g. Mushroom spawn' : 'e.g. Farm gate order'} /></label>
+        {#if form.kind !== 'batch' && form.kind !== 'spoilage' && !isNonSaleUse(form.kind) && (form.kind !== 'sale' || form.product !== 'mushrooms')}
+          <label class="wide">Batch{requiresBatch ? '' : ' (optional)'}<select value={form.batch} onchange={(event) => { if (form) form.batch = event.currentTarget.value; }} required={requiresBatch}><option value="">{batchOptions.length ? 'Choose a batch' : 'No batches available'}</option>{#each batchOptions as batch}<option value={batch.id}>{batch.label}</option>{/each}</select></label>
+          {#if requiresBatch && !batchOptions.length}<p class="wide muted">Create a batch under {selectedProduct.name} before adding this record.</p>{/if}
+        {/if}
+        {#if form.kind === 'sale'}
+          <label>Payment type<select disabled={!!form.paidOn || savedSale?.paymentType === 'credit'} value={form.paymentType ?? 'cash'} onchange={(event) => {
+            if (form) form.paymentType = event.currentTarget.value as PaymentType;
+          }}><option value="cash">Cash</option><option value="credit">Credit</option></select></label>
+          <label>{form.product === 'mushrooms' ? 'Number of punnets' : 'Quantity sold'}<input type="number" min="1" step="1" required readonly={!!form.paidOn} bind:value={form.quantity} /></label>
+          <label>Price per {form.unit || 'unit'} ({farm.currency})<input type="number" min="0" step="0.01" readonly={!!form.paidOn} bind:value={form.rate} /></label>
+          {#if form.product === 'mushrooms'}<label>Punnet size (g)<input type="number" min="1" step="1" required bind:value={form.grams} /></label>
+          {:else}<label>Sale unit<input required maxlength="30" bind:value={form.unit} /></label>{/if}
+        {:else if form.kind === 'expense'}
+          <label>Quantity<input type="number" min="0.001" step="0.001" required bind:value={form.quantity} /></label>
+          <label>Unit cost ({farm.currency})<input type="number" min="0" step="0.01" required bind:value={form.rate} /></label>
+        {:else if isNonSaleUse(form.kind)}
+          <label>Number of punnets<input type="number" min="1" step="1" required bind:value={form.quantity} /></label>
+          <label>Punnet size (g)<input type="number" min="1" step="1" required bind:value={form.grams} /></label>
+        {:else if form.kind === 'spoilage'}
+          <label class="wide">Weight discarded (kg)<input type="number" min="0.001" step="0.001" required bind:value={form.quantity} /></label>
+        {:else if form.kind === 'production' || form.kind === 'growth'}
+          <label class="wide">{form.kind === 'growth' ? 'Average weight (kg)' : form.product === 'chicks' ? 'Chicks hatched' : form.product === 'broilers' ? 'Birds recorded' : 'Harvest weight (kg)'}<input type="number" min={form.kind === 'growth' || selectedProduct.unit === 'kg' ? 0.001 : 1} step={form.kind === 'growth' || selectedProduct.unit === 'kg' ? 0.001 : 1} required bind:value={form.quantity} /></label>
+        {:else if form.product === 'chicks'}
+          <label>Breeding hens<input type="number" min="0" step="1" bind:value={form.hens} /></label>
+          <label>Breeding cocks<input type="number" min="0" step="1" bind:value={form.cocks} /></label>
+          <label>Eggs set<input type="number" min="0" step="1" bind:value={form.eggsSet} /></label>
+        {:else if form.product === 'broilers'}
+          <label>Starting bird count<input type="number" min="1" step="1" required bind:value={form.quantity} /></label>
+        {/if}
+        <label class="wide">Notes (optional)<textarea rows="2" maxlength="1000" bind:value={form.notes}></textarea></label>
+      </div>
+      {#if formError}<p class="alert" role="alert">{formError}</p>{/if}
+      {#if form.kind === 'sale' || form.kind === 'expense'}<div class="form-total"><span>Total{form.grams ? ' · ' + formatNumber((form.quantity || 0) * form.grams / 1000) + ' kg' : ''}</span><strong>{formatMoney(amount({ ...form, quantity: form.quantity || 0, rate: form.rate || 0 }))}</strong></div>{/if}
+      {#if isNonSaleUse(form.kind)}<div class="form-total"><span>Weight leaving stock</span><strong>{formatWeight((form.quantity || 0) * (form.grams || 0) / 1000)}</strong></div>{/if}
+      {#if projectedStock !== null}<p class="stock-preview" class:stock-shortfall={projectedStock < 0}>Estimated stock after saving <strong>{formatNumber(projectedStock)} kg</strong></p>{/if}
+      {#if form.paidOn}<p class="payment-copy">Payment received {shortDate(form.paidOn)} {form.paidOn.slice(0, 4)}.</p>{/if}
+      <div class="dialog-actions">
+        {#if form.id}<button type="button" class="danger" disabled={saving} onclick={() =>
+          confirmAction('Delete this record?', 'This removes the record from your farm totals and history.', 'Delete record', () => { void deleteEntry(); })}>Delete</button>{/if}
+        {#if savedSale?.paymentType === 'credit'}<button type="button" class="quiet" disabled={saving} onclick={startPayment}>Record payment</button>{/if}
+        <button type="button" class="quiet" disabled={saving} onclick={closeForm}>Cancel</button>
+        <button class="primary" disabled={!ready || saving || (requiresBatch && !batchOptions.length)}>{saving ? 'Saving…' : 'Save record'}</button>
+      </div>
+    </form>
+    {/if}
+  {/if}
+</dialog>
+
+<dialog class="feedback-dialog" bind:this={feedbackDialog} aria-labelledby="feedback-title" aria-describedby="feedback-message"
+  oncancel={(event) => { event.preventDefault(); if (!saving) feedback = null; }}>
+  {#if feedback}
+    <div aria-live="polite" aria-atomic="true">
+      <h2 id="feedback-title">{feedback.title}</h2>
+      <p id="feedback-message">{feedback.message}</p>
+    </div>
+    <div class="dialog-actions">
+      {#if feedback.phase === 'progress'}
+        <progress aria-label="Saving changes"></progress>
+      {:else if feedback.phase === 'confirm'}
+        <button class="quiet" onclick={() => { feedback = null; feedbackAction = undefined; }}>Cancel</button>
+        <button class="primary" onclick={() => {
+          const action = feedbackAction;
+          feedbackAction = undefined;
+          feedback = null;
+          action?.();
+        }}>{feedback.action}</button>
+      {:else}
+        <button class="primary" onclick={() => feedback = null}>Done</button>
+      {/if}
+    </div>
+  {/if}
+</dialog>
+
+{#snippet metric(label: string, value: string, detail: string, Icon: typeof Wallet, color: string)}
+  <section class="metric"><div class="metric-top"><span class={'tile ' + color}><Icon size={19} /></span></div><h2>{label}</h2><strong>{value}</strong><p>{detail}</p></section>
+{/snippet}
