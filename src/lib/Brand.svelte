@@ -1,10 +1,10 @@
 <script lang="ts">
-  import { base } from '$app/paths';
+  import { asset } from '$app/paths';
   let { href = '/' }: { href?: string } = $props();
 </script>
 
 <a class="imla-brand" {href} aria-label="Imla Farm Management System">
-  <span class="imla-mark"><img src={base + '/imla-mark.svg'} alt="" width="28" height="18" /></span>
+  <span class="imla-mark"><img src={asset('imla-mark.svg')} alt="" width="28" height="18" /></span>
   <span class="imla-name">Imla <small>Farm Management System</small></span>
 </a>
 

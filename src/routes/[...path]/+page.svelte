@@ -6,18 +6,22 @@
     ChevronDown, ChevronLeft, ChevronRight, ClipboardList, Download, Egg, Feather, LayoutGrid,
     Leaf, LogOut, Menu, Package, Plus, Receipt, Search, Settings, ShoppingBasket, Sprout, Trash2, Wallet, Wheat, X
   } from 'lucide-svelte';
-  import { amount, batchTotals, dateKey, emptyFarm, farmStorageKey, findProduct, isNonSaleUse, legacyFarmKey, loadFarm, mushroomStock, products, receiptDate, saveFarm, sum } from '$lib/farm';
-  import { cashReceipts, financialReport, mushroomOutputReport, otherOutputReport, PAGE_SIZE, salesReport } from '$lib/farm-reports';
-  import type { Interval } from '$lib/farm-reports';
-  import Brand from '$lib/Brand.svelte';
-  import ReportChart from '$lib/ReportChart.svelte';
-  import WorkspaceSettings from '$lib/WorkspaceSettings.svelte';
-  import { makeBackup, readBackup, recordsCsv, validateFarm } from '$lib/farm-files';
-  import type { Entry, Farm, Kind, PaymentType, ProductId } from '$lib/farm';
+  import { amount, batchTotals, dateKey, emptyFarm, farmStorageKey, findProduct, isNonSaleUse, legacyFarmKey, loadFarm, mushroomStock, products, receiptDate, saveFarm, sum } from '#lib/farm.ts';
+  import { cashReceipts, dailySalesReport, financialReport, mushroomOutputReport, otherOutputReport, PAGE_SIZE, salesReport } from '#lib/farm-reports.ts';
+  import { salesSnapshot } from '#lib/sales-page.ts';
+  import type { SalesPage, SalesQuery } from '#lib/sales-page.ts';
+  import type { Interval } from '#lib/farm-reports.ts';
+  import Brand from '#lib/Brand.svelte';
+  import ReportChart from '#lib/ReportChart.svelte';
+  import WorkspaceSettings from '#lib/WorkspaceSettings.svelte';
+  import { watchIdle } from '#lib/idle-guard.ts';
+  import { makeBackup, readBackup, recordsCsv, validateFarm } from '#lib/farm-files.ts';
+  import type { Entry, Farm, Kind, PaymentType, ProductId } from '#lib/farm.ts';
   import type { PageProps } from './$types';
   import './farm.css';
 
   let { data }: PageProps = $props();
+  const initialContext = untrack(() => data.sessionContext);
   const productIcons = { mushrooms: Sprout, covo: Carrot, chicks: Egg, broilers: Feather };
   const kinds = {
     sale: { label: 'Sale', plural: 'Sales', icon: ShoppingBasket, color: 'sage' },
@@ -40,6 +44,12 @@
   const sections: Record<string, Kind[]> = { sales: ['sale'], 'credit-sales': ['sale'], expenses: ['expense'], production: ['production', 'batch', 'growth', 'spoilage', 'sample', 'home'], batches: ['batch'], financials: ['sale', 'expense'] };
   let farm = $state<Farm>(untrack(() => data.snapshot?.farm ?? emptyFarm()));
   let revision = $state(untrack(() => data.snapshot?.revision ?? 0));
+  let remoteSales = $state<SalesPage | null>(untrack(() => data.salesPage));
+  let loadedSalesKey = untrack(() => JSON.stringify(data.salesQuery));
+  let salesRefresh = $state(0);
+  let salesLoading = $state(false);
+  let salesError = $state('');
+  let formRevision = 0;
   let saving = $state(false);
   let saveError = $state('');
   let ready = $state(false);
@@ -49,6 +59,8 @@
   let storageError = $state('');
   let canImportLegacy = $state(false);
   let mobileNav = $state(false);
+  let menuButton: HTMLButtonElement;
+  let closeMenuButton = $state<HTMLButtonElement>();
   let period = $state('30');
   let financialPeriod = $state('all');
   let productFilter = $state('');
@@ -85,7 +97,10 @@
   let inPeriod = $derived(scoped.filter((entry) => entry.date >= dateStart && entry.date <= dateEnd));
   let sales = $derived(inPeriod.filter((entry) => entry.kind === 'sale'));
   let creditSales = $derived(sales.filter((entry) => entry.paymentType === 'credit'));
-  let unpricedCredit = $derived(creditSales.filter((entry) => amount(entry) === 0).length);
+  let pagedSales = $derived(Boolean(data.salesPage));
+  let remoteTotal = $derived(remoteSales?.daily.reduce((total, day) => total + Math.round(day.total * 100), 0) ?? 0);
+  let unpricedCredit = $derived(pagedSales ? remoteSales?.daily.reduce((total, day) => total + day.zeroCount, 0) ?? 0 :
+    creditSales.filter((entry) => amount(entry) === 0).length);
   let collectedSales = $derived(cashReceipts(scoped, dateStart, dateEnd));
   let expenses = $derived(inPeriod.filter((entry) => entry.kind === 'expense'));
   let production = $derived(inPeriod.filter((entry) => entry.kind === 'production'));
@@ -111,15 +126,26 @@
         .some((value) => value.toLocaleLowerCase().includes(recordQuery.trim().toLocaleLowerCase())))
     .slice().sort((a, b) => sortDirection === 'newest' ? tableDate(b).localeCompare(tableDate(a)) : tableDate(a).localeCompare(tableDate(b))));
   let pageStart = $derived(Math.min(tablePage, Math.max(0, Math.ceil(rows.length / PAGE_SIZE) - 1)) * PAGE_SIZE);
-  let visibleRows = $derived(rows.slice(pageStart, pageStart + PAGE_SIZE));
-  let salesChart = $derived(salesReport(section === 'credit-sales' || saleFilter === 'credit' ? creditSales : collectedSales, salesInterval));
+  let recordCount = $derived(pagedSales ? remoteSales?.total ?? 0 : rows.length);
+  let firstRecord = $derived(pagedSales ? remoteSales?.start ?? 0 : pageStart);
+  let visibleRows = $derived(pagedSales ? remoteSales?.rows ?? [] : rows.slice(pageStart, pageStart + PAGE_SIZE));
+  let salesChart = $derived(pagedSales ? dailySalesReport(remoteSales?.daily ?? [], salesInterval) :
+    salesReport(section === 'credit-sales' || saleFilter === 'credit' ? creditSales : collectedSales, salesInterval));
+  let salesQuery = $derived<SalesQuery>({
+    product: product?.id ?? productFilter, payment: section === 'credit-sales' ? 'credit' : saleFilter,
+    from: dateStart, to: dateEnd, search: recordQuery.trim().toLocaleLowerCase(), batch: batchFilter,
+    oldest: sortDirection === 'oldest', page: tablePage
+  });
   let outputChart = $derived(mushroomOutputReport(inPeriod, outputInterval));
   let outputProduct = $derived(findProduct(product?.id ?? (productFilter as ProductId || 'mushrooms')));
   let otherOutput = $derived(outputProduct.id === 'mushrooms' ? [] : otherOutputReport(inPeriod, outputProduct.id, outputInterval));
   let financials = $derived(financialReport([...collectedSales, ...expenses], financeInterval));
   let selectedProduct = $derived(form ? findProduct(form.product) : null);
   let projectedStock = $derived(form?.product === 'mushrooms' && (form.kind === 'sale' || form.kind === 'spoilage' || isNonSaleUse(form.kind))
-    ? mushroomStock([...farm.entries.filter((entry) => entry.id !== form?.id), {
+    ? pagedSales && remoteSales
+      ? remoteSales.mushroomAvailable + ((entryIndex.get(form.id)?.quantity ?? 0) * (entryIndex.get(form.id)?.grams ?? 0)
+        - (form.quantity || 0) * (form.grams || 0)) / 1000
+      : mushroomStock([...farm.entries.filter((entry) => entry.id !== form?.id), {
       ...form, quantity: form.quantity || 0, grams: form.grams || 0
     }]).available : null);
   let batchOptions = $derived(farm.entries.filter((entry) => entry.kind === 'batch' && entry.product === form?.product));
@@ -128,7 +154,28 @@
   let points = $derived(makeChart(chartMode === 'sales' ? collectedSales : expenses, dateStart, dateEnd));
   let chartMax = $derived(Math.max(10, Math.ceil(Math.max(...points.map((point) => point.total)) / 40) * 40));
 
+  let redirectingToSignIn = false;
+  function lockWorkspace() {
+      if (redirectingToSignIn) return;
+      redirectingToSignIn = true;
+      document.documentElement.dataset.imlaLocked = 'true';
+      const query = new URLSearchParams({ locked: '1', next: window.location.pathname + window.location.search });
+      const stop = new AbortController();
+      const timeout = setTimeout(() => stop.abort(), 2500);
+      void fetch('/auth/sign-out?' + query, { method: 'POST', redirect: 'manual', signal: stop.signal,
+        headers: initialContext ? { 'x-imla-session': initialContext } : {} })
+        .catch(() => {})
+        .finally(() => {
+          clearTimeout(timeout);
+          window.location.replace('/auth/sign-in?' + query);
+        });
+  }
+
   onMount(() => {
+    const stopIdle = data.expiresAt && initialContext ? watchIdle(data.expiresAt, data.serverNow, initialContext, lockWorkspace) : undefined;
+    const desktop = window.matchMedia('(min-width: 901px)');
+    const resetMobileNav = () => { if (desktop.matches) mobileNav = false; };
+    desktop.addEventListener('change', resetMobileNav);
     try {
       if (data.local) farm = loadFarm(data.accountId);
       canImportLegacy = !data.local && revision === 0 && Boolean(previousBrowserRecords());
@@ -146,17 +193,32 @@
       }
     }
     window.addEventListener('storage', syncStorage);
-    return () => window.removeEventListener('storage', syncStorage);
+    return () => {
+      stopIdle?.();
+      desktop.removeEventListener('change', resetMobileNav);
+      window.removeEventListener('storage', syncStorage);
+    };
+  });
+
+  $effect(() => {
+    if (data.sessionContext !== initialContext) {
+      document.documentElement.dataset.imlaLocked = 'true';
+      window.location.reload();
+    }
   });
 
   $effect(() => {
     const snapshot = data.snapshot;
-    if (snapshot && snapshot.revision > revision && !saving && !form && !restoreCandidate) {
+    const page = data.salesPage;
+    const query = data.salesQuery;
+    untrack(() => {
+      if (!snapshot) return;
+      remoteSales = page;
+      loadedSalesKey = JSON.stringify(query);
       farm = snapshot.farm;
       revision = snapshot.revision;
-      canImportLegacy = false;
-      tablePage = 0;
-    }
+      if (revision > 0) canImportLegacy = false;
+    });
   });
 
   $effect(() => {
@@ -169,8 +231,71 @@
     tablePage = 0;
   });
 
+  $effect(() => {
+    if (!ready || !pagedSales) return;
+    const query = salesQuery;
+    const key = JSON.stringify(query);
+    salesRefresh;
+    if (key === loadedSalesKey) {
+      salesLoading = false;
+      salesError = '';
+      return;
+    }
+    const controller = new AbortController();
+    salesLoading = true;
+    salesError = '';
+    const timer = setTimeout(async () => {
+      try {
+        const response = await requestSales(query, controller.signal);
+        if (response.status === 401) lockWorkspace();
+        if (!response.ok) throw Error();
+        const result: SalesPage = await response.json();
+        if (controller.signal.aborted || result.revision < revision) return;
+        remoteSales = result;
+        farm = salesSnapshot(result).farm;
+        revision = result.revision;
+        loadedSalesKey = key;
+      } catch {
+        if (!controller.signal.aborted) salesError = 'Could not load sales. Try again.';
+      } finally {
+        if (!controller.signal.aborted) salesLoading = false;
+      }
+    }, 140);
+    return () => { clearTimeout(timer); controller.abort(); };
+  });
+
+  function requestSales(query: SalesQuery & { export?: boolean }, signal?: AbortSignal) {
+    return fetch('/api/farm/sales', { method: 'POST', signal,
+      headers: { 'content-type': 'application/json', 'x-imla-session': initialContext ?? '' },
+      body: JSON.stringify(query) });
+  }
+
+  async function exportRecords() {
+    try {
+      const response = pagedSales ? await requestSales({ ...salesQuery, export: true }) : null;
+      if (response?.status === 401) lockWorkspace();
+      if (response && !response.ok) throw Error();
+      download('imla-' + section + '-' + today + '.csv',
+        response ? await response.text() : recordsCsv(rows, farm.entries, farm.currency), 'text/csv;charset=utf-8');
+    } catch {
+      feedback = { phase: 'error', title: 'Could not export records', message: 'Try exporting again.' };
+    }
+  }
+
   function formatMoney(value: number) {
     return new Intl.NumberFormat('en-US', { style: 'currency', currency: farm.currency, maximumFractionDigits: 2 }).format(value);
+  }
+
+  async function showNavigation() {
+    mobileNav = true;
+    await tick();
+    closeMenuButton?.focus();
+  }
+
+  async function closeNavigation() {
+    mobileNav = false;
+    await tick();
+    menuButton?.focus();
   }
 
   function formatNumber(value: number) {
@@ -241,7 +366,7 @@
     feedback = { phase: 'confirm', title, message, action };
   }
 
-  async function persist(next: Farm, progress: string, success: string) {
+  async function persist(next: Farm, progress: string, success: string, sale?: { entry: Entry } | { removeId: string }) {
     if (saving) return false;
     if (storageError) {
       feedback = { phase: 'error', title: 'Could not save changes', message: storageError };
@@ -254,13 +379,15 @@
       if (data.local) {
         saveFarm(data.accountId, next);
       } else {
+        if (pagedSales && !sale) throw Error('A sales page cannot replace the workspace.');
         const response = await fetch('/api/farm', {
-          method: 'PUT',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ revision, farm: next })
+          method: sale ? 'PATCH' : 'PUT',
+          headers: { 'content-type': 'application/json', 'x-imla-session': initialContext ?? '' },
+          body: JSON.stringify(sale ? { revision: formRevision, ...sale } : { revision, farm: next })
         });
         const result = await response.json();
         if (!response.ok) {
+          if (response.status === 401) lockWorkspace();
           saveError = result.message || 'Imla could not save your changes.';
           feedback = { phase: 'error', title: 'Could not save changes', message: saveError };
           return false;
@@ -268,6 +395,10 @@
         revision = result.revision;
       }
       farm = next;
+      if (pagedSales) {
+        loadedSalesKey = '';
+        salesRefresh++;
+      }
       canImportLegacy = false;
       feedback = { phase: 'success', title: success, message: '' };
       return true;
@@ -325,6 +456,7 @@
     }
     if (kind === 'sale') entry.paymentType ??= !existing && section === 'credit-sales' ? 'credit' : 'cash';
     form = entry;
+    formRevision = revision;
     recordingPayment = false;
     formError = '';
     await tick();
@@ -360,7 +492,7 @@
       return;
     }
     if (await persist({ ...farm, entries: farm.entries.map((entry) => entry.id === sale.id ? settled : entry) },
-      'Recording payment', 'Payment recorded. The sale is now in Cash Sales.')) {
+      'Recording payment', 'Payment recorded. The sale is now in Cash Sales.', { entry: settled })) {
       tablePage = 0;
       closeForm();
     } else formError = saveError || storageError;
@@ -406,7 +538,8 @@
     const entries = editing
       ? farm.entries.map((item) => item.id === entry.id ? entry : item)
       : [...farm.entries, entry];
-    if (await persist({ ...farm, entries }, editing ? 'Updating record' : 'Creating record', kinds[entry.kind].label + ' saved.')) {
+    if (await persist({ ...farm, entries }, editing ? 'Updating record' : 'Creating record', kinds[entry.kind].label + ' saved.',
+      entry.kind === 'sale' ? { entry } : undefined)) {
       tablePage = 0;
       closeForm();
     } else formError = saveError || storageError;
@@ -419,7 +552,8 @@
       feedback = { phase: 'error', title: 'Could not delete batch', message: formError };
       return;
     }
-    if (await persist({ ...farm, entries: farm.entries.filter((entry) => entry.id !== form?.id) }, 'Deleting record', 'Record deleted.')) {
+    if (await persist({ ...farm, entries: farm.entries.filter((entry) => entry.id !== form?.id) }, 'Deleting record', 'Record deleted.',
+      form.kind === 'sale' ? { removeId: form.id } : undefined)) {
       tablePage = 0;
       closeForm();
     } else formError = saveError || storageError;
@@ -445,9 +579,11 @@
   <meta name="description" content="Track farm sales, expenses, growing batches and production in Imla Farm Management System." />
 </svelte:head>
 
-{#if mobileNav}<button class="scrim" aria-label="Close navigation" onclick={() => mobileNav = false}></button>{/if}
+<svelte:window onkeydown={(event) => { if (event.key === 'Escape' && mobileNav) { event.preventDefault(); void closeNavigation(); } }} />
+<div class="workspace-locked" role="status">Workspace locked. Returning to sign in…</div>
+{#if mobileNav}<button class="scrim" tabindex="-1" aria-label="Close navigation" onclick={closeNavigation}></button>{/if}
 <aside id="farm-navigation" class:mobile-open={mobileNav} class="sidebar" aria-label="Farm navigation">
-  <Brand />
+  <div class="sidebar-brand"><Brand />{#if mobileNav}<button class="icon-button close-menu" bind:this={closeMenuButton} aria-label="Close navigation" onclick={closeNavigation}><X size={20} /></button>{/if}</div>
   <div class="nav-content">
     <p class="nav-label">WORKSPACE</p>
     {#each navigation as item}
@@ -461,14 +597,14 @@
   </div>
   <div class="sidebar-footer">
     <a href="/settings" class:current={section === 'settings'}><Settings size={18} /> Settings</a>
-    {#if !data.local}<form method="POST" action="/auth/sign-out"><button class="sign-out" type="submit"><LogOut size={18} /> Sign out</button></form>{/if}
+    {#if !data.local}<form method="POST" action="/auth/sign-out"><input type="hidden" name="sessionContext" value={initialContext ?? ''} /><button class="sign-out" type="submit"><LogOut size={18} /> Sign out</button></form>{/if}
     <div class="workspace"><span class="avatar"><Leaf size={17} /></span><div><strong>My farm</strong><small>Personal workspace</small></div></div>
   </div>
 </aside>
 
-<div class="shell">
+<div class="shell" inert={mobileNav}>
   <header class="topbar">
-    <div class="breadcrumbs"><button class="icon-button menu" aria-label="Open navigation" aria-expanded={mobileNav} aria-controls="farm-navigation" onclick={() => mobileNav = true}><Menu size={22} /></button><span>Workspace</span><ChevronRight size={14} /><strong>{product ? 'Farm products' : title}</strong>{#if product}<ChevronRight size={14} /><strong>{product.name}</strong>{/if}</div>
+    <div class="breadcrumbs"><button class="icon-button menu" bind:this={menuButton} aria-label="Open navigation" aria-expanded={mobileNav} aria-controls="farm-navigation" onclick={showNavigation}><Menu size={22} /></button><span>Workspace</span><ChevronRight size={14} /><strong>{product ? 'Farm products' : title}</strong>{#if product}<ChevronRight size={14} /><strong>{product.name}</strong>{/if}</div>
     <div class="top-actions"><span class="mode"><i></i>{data.local ? 'Local storage' : 'Supabase storage'}</span></div>
   </header>
 
@@ -554,7 +690,7 @@
     {#if valid && (section === 'sales' || section === 'credit-sales')}
       {@const showingCredit = section === 'credit-sales' || saleFilter === 'credit'}
       <ReportChart title={section === 'credit-sales' ? 'Credit sales totals' : 'Sales totals'}
-        description={showingCredit ? formatMoney(sum(creditSales, amount)) + ' in open credit sales for the selected dates.' +
+        description={showingCredit ? formatMoney(pagedSales ? remoteTotal / 100 : sum(creditSales, amount)) + ' in open credit sales for the selected dates.' +
           (unpricedCredit ? ' ' + unpricedCredit + (unpricedCredit === 1 ? ' sale has' : ' sales have') + ' a zero total.' : '') :
           'Cash received by period. Credit payments count on the day they are received.'}
         rows={salesChart} labels={[showingCredit ? 'Open credit sales' : 'Cash received']} bind:interval={salesInterval} format={formatMoney} />
@@ -632,7 +768,7 @@
     {/if}
 
     {#if valid && section === 'settings'}
-      <WorkspaceSettings {farm} local={data.local} accountEmail={data.accountEmail} {ready} {saving} {storageError}
+      <WorkspaceSettings {farm} local={data.local} accountEmail={data.accountEmail} sessionContext={initialContext} {ready} {saving} {storageError}
         {canImportLegacy} {restoreCandidate} {restoreError}
         onSave={(currency, defaults) => persist({ ...farm, currency, defaults }, 'Saving settings', 'Settings saved.')}
         onBackup={() => download('imla-' + today + '.json', makeBackup(farm), 'application/json')}
@@ -643,22 +779,29 @@
     {:else if valid}
       <section class="panel activity">
         <div class="panel-heading">
-          <div><h2>{batchDetail ? 'Batch history' : section === 'overview' ? 'Recent activity' : batchList ? 'Batch records' : section === 'credit-sales' ? 'Credit sales records' : title === product?.name ? (section[0].toUpperCase() + section.slice(1)) + ' records' : title + ' records'}</h2><p>{rows.length} records</p></div>
+          <div><h2>{batchDetail ? 'Batch history' : section === 'overview' ? 'Recent activity' : batchList ? 'Batch records' : section === 'credit-sales' ? 'Credit sales records' : title === product?.name ? (section[0].toUpperCase() + section.slice(1)) + ' records' : title + ' records'}</h2><p>{recordCount} records</p></div>
           <div class="table-actions">
             {#if section === 'production'}<button class="quiet" onclick={() => openForm('batch')}><Plus size={16} /> Batch</button><button class="quiet" onclick={() => openForm('growth')}><Plus size={16} /> Growth check</button>{/if}
-            <button class="quiet" disabled={!rows.length} onclick={() => download('imla-' + section + '-' + today + '.csv', recordsCsv(rows, farm.entries, farm.currency), 'text/csv;charset=utf-8')}><Download size={16} /> Export CSV</button>
+            <button class="quiet" disabled={!recordCount || salesLoading || !!salesError} onclick={exportRecords}><Download size={16} /> Export CSV</button>
           </div>
         </div>
         <div class="record-filters">
-          <label class="filter search"><Search size={16} /><input type="search" aria-label="Search records" placeholder="Search records" bind:value={recordQuery} oninput={() => tablePage = 0} /></label>
+          <label class="filter search"><Search size={16} /><input type="search" maxlength="200" aria-label="Search records" placeholder="Search records" bind:value={recordQuery} oninput={() => tablePage = 0} /></label>
           {#if section === 'sales'}<label class="filter"><select aria-label="Filter by payment type" value={saleFilter} onchange={(event) => {
             saleFilter = event.currentTarget.value as typeof saleFilter;
             tablePage = 0;
           }}><option value="all">All sales</option><option value="cash">Cash Sales</option><option value="credit">Open credit sales</option></select><ChevronDown size={14} /></label>{/if}
           {#if !product && section !== 'financials'}<label class="filter"><select aria-label="Filter by product" bind:value={productFilter} onchange={() => { batchFilter = ''; tablePage = 0; }}><option value="">All products</option>{#each products as item}<option value={item.id}>{item.name}</option>{/each}</select><ChevronDown size={14} /></label>{/if}
           {#if !batchDetail && !batchList && batches.length}<label class="filter"><select aria-label="Filter by batch" bind:value={batchFilter} onchange={() => tablePage = 0}><option value="">All batches</option>{#each batches as batch}<option value={batch.id}>{batch.label}</option>{/each}</select><ChevronDown size={14} /></label>{/if}
+          <button class="quiet mobile-sort" onclick={() => { sortDirection = sortDirection === 'newest' ? 'oldest' : 'newest'; tablePage = 0; }}>
+            {sortDirection === 'newest' ? 'Newest first' : 'Oldest first'} <ChevronDown size={15} />
+          </button>
         </div>
-        {#if visibleRows.length}
+        {#if pagedSales && salesLoading}
+          <div class="empty" role="status">Loading sales…</div>
+        {:else if pagedSales && salesError}
+          <div class="empty" role="alert"><p>{salesError}</p><button class="quiet" onclick={() => salesRefresh++}>Retry</button></div>
+        {:else if visibleRows.length}
           <div class="table-scroll"><table>
             <thead><tr><th scope="col">Record</th><th scope="col">{batchList ? 'Production' : 'Type'}</th><th scope="col"><button class="sort" onclick={() => { sortDirection = sortDirection === 'newest' ? 'oldest' : 'newest'; tablePage = 0; }}>Date <ChevronDown size={13} class={sortDirection === 'oldest' ? 'flipped' : ''} /></button></th><th scope="col">{batchList ? 'Batch costs' : 'Amount / quantity'}</th><th scope="col"><span class="sr-only">Open record</span></th></tr></thead>
             <tbody>{#each visibleRows as entry (entry.id)}
@@ -671,7 +814,7 @@
               {:else}<button class="icon-button" aria-label={'Open ' + entry.label} onclick={() => openForm(entry.kind, entry)}><ChevronRight size={17} /></button>{/if}</td></tr>
             {/each}</tbody>
           </table></div>
-          {#if rows.length > PAGE_SIZE}<div class="pagination"><span>{pageStart + 1}–{pageStart + visibleRows.length} of {rows.length}</span><button class="icon-button" aria-label="Previous page" disabled={pageStart === 0} onclick={() => tablePage = pageStart / PAGE_SIZE - 1}><ChevronLeft size={17} /></button><button class="icon-button" aria-label="Next page" disabled={pageStart + PAGE_SIZE >= rows.length} onclick={() => tablePage = pageStart / PAGE_SIZE + 1}><ChevronRight size={17} /></button></div>{/if}
+          {#if recordCount > PAGE_SIZE}<div class="pagination"><span>{firstRecord + 1}–{firstRecord + visibleRows.length} of {recordCount}</span><button class="icon-button" aria-label="Previous page" disabled={firstRecord === 0} onclick={() => tablePage = firstRecord / PAGE_SIZE - 1}><ChevronLeft size={17} /></button><button class="icon-button" aria-label="Next page" disabled={firstRecord + PAGE_SIZE >= recordCount} onclick={() => tablePage = firstRecord / PAGE_SIZE + 1}><ChevronRight size={17} /></button></div>{/if}
         {:else}
           <div class="empty"><span class="tile sage"><ClipboardList size={21} /></span><strong>No records to show</strong><p>{batchDetail ? 'Record production or an expense to start this batch history.' : scoped.length ? 'Adjust your filters or add a record.' : 'Add your first record to start tracking farm activity.'}</p></div>
         {/if}

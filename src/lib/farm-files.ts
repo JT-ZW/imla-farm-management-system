@@ -7,13 +7,13 @@ const nonnegative = (value: unknown): value is number =>
   typeof value === 'number' && Number.isFinite(value) && value >= 0;
 const text = (value: unknown, max: number): value is string => typeof value === 'string' && value.length <= max;
 
-function isDate(value: unknown): value is string {
+export function isDate(value: unknown): value is string {
   if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
   const date = new Date(value);
   return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
 }
 
-function isEntry(value: unknown): value is Entry {
+export function isEntry(value: unknown): value is Entry {
   return object(value) && text(value.id, 100) && Boolean(value.id) &&
     entryKinds.some((kind) => kind === value.kind) && products.some((item) => item.id === value.product) &&
     isDate(value.date) && text(value.label, 100) && Boolean(value.label.trim()) &&

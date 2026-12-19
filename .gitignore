@@ -1,6 +1,7 @@
 node_modules/
 .svelte-kit/
 .npm-cache/
+.vercel/
 build/
 .env*
 !.env.example

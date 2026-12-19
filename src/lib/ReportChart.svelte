@@ -28,7 +28,8 @@
     <ul class="legend" aria-label="Chart legend">
       {#each labels as label, index}<li><i class={'series-' + index}></i>{label}</li>{/each}
     </ul>
-    <div class="report-scroll">
+    <!-- svelte-ignore a11y_no_noninteractive_tabindex (Keyboard users need to scroll the chart.) -->
+    <div class="report-scroll" role="region" aria-label={title + ' chart'} tabindex="0">
       <div class="report-plot" style:min-width={(visible.length * 78 + 50) + 'px'}>
         <div class="report-axis" aria-hidden="true">{#each axis as value}<span>{format(value)}</span>{/each}</div>
         {#each visible as row (row.key)}
@@ -51,7 +52,8 @@
       </div>
     </div>
     {#if showTable}
-      <div class="table-scroll"><table><caption class="sr-only">{title} totals</caption><thead><tr><th scope="col">Period</th>
+      <!-- svelte-ignore a11y_no_noninteractive_tabindex (Keyboard users need to scroll the report table.) -->
+      <div class="table-scroll" role="region" aria-label={title + ' table'} tabindex="0"><table><caption class="sr-only">{title} totals</caption><thead><tr><th scope="col">Period</th>
         {#each labels as label}<th scope="col">{label}</th>{/each}</tr></thead>
         <tbody>{#each visible as row (row.key)}<tr><th scope="row">{row.label}</th>
           {#each row.values as value}<td>{format(value)}</td>{/each}</tr>{/each}</tbody>

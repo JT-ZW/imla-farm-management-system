@@ -4,10 +4,10 @@
   import type { Defaults, Farm, ProductId } from './farm';
 
   let {
-    farm, local, accountEmail, ready, saving, storageError, canImportLegacy, restoreCandidate, restoreError,
+    farm, local, accountEmail, sessionContext, ready, saving, storageError, canImportLegacy, restoreCandidate, restoreError,
     onSave, onBackup, onExport, onInspectBackup, onCancelRestore, onRestore, onImportLegacy
   }: {
-    farm: Farm; local: boolean; accountEmail: string | null; ready: boolean; saving: boolean; storageError: string;
+    farm: Farm; local: boolean; accountEmail: string | null; sessionContext: string | null; ready: boolean; saving: boolean; storageError: string;
     canImportLegacy: boolean; restoreCandidate: Farm | null; restoreError: string;
     onSave: (currency: string, defaults: Farm['defaults']) => Promise<boolean>;
     onBackup: () => void; onExport: (product: ProductId | '') => void;
@@ -137,7 +137,7 @@
       {#if !local}
         <div class="table-actions account-actions">
           <a class="quiet" href="/auth/reset-password"><KeyRound size={16} /> Change password</a>
-          <form method="POST" action="/auth/sign-out"><button class="quiet" type="submit"><LogOut size={16} /> Sign out</button></form>
+          <form method="POST" action="/auth/sign-out"><input type="hidden" name="sessionContext" value={sessionContext ?? ''} /><button class="quiet" type="submit"><LogOut size={16} /> Sign out</button></form>
         </div>
       {/if}
     </section>

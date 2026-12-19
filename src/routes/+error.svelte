@@ -1,12 +1,12 @@
 <script lang="ts">
   import { page } from '$app/state';
-  import { base } from '$app/paths';
+  import { asset } from '$app/paths';
 </script>
 
 <svelte:head><title>Imla Farm Management System · {page.status === 404 ? 'Page unavailable' : 'Something went wrong'}</title></svelte:head>
 
 <main>
-  <div class="mark"><img src={base + '/imla-mark.svg'} width="28" height="18" alt="Imla" /></div>
+  <div class="mark"><img src={asset('imla-mark.svg')} width="28" height="18" alt="Imla" /></div>
   <h1>{page.status === 404 ? 'Page unavailable' : 'Something went wrong'}</h1>
   <p>{page.error?.message ?? 'Try again in a moment.'}</p>
   <div class="actions">

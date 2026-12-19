@@ -47,4 +47,6 @@ a { color: var(--brand-green-dark); }
   .auth-brand-copy, .auth-brand-footer { display: none; }
   .auth-field { height: 200%; bottom: -70%; }
   .auth-form-panel { align-items: start; padding: 32px 24px; }
+  .auth-card input { font-size: 16px; }
+  .auth-password button { width: 44px; height: 44px; top: 0; right: 1px; }
 }

@@ -4,7 +4,8 @@ import pg from 'pg';
 
 const migrations = [
   '202612160001_farmapp.sql', '202612160002_farmapp_stock_use.sql',
-  '202612160003_farmapp_sale_payment.sql', '202612160004_farmapp_credit_settlement.sql'
+  '202612160003_farmapp_sale_payment.sql', '202612160004_farmapp_credit_settlement.sql',
+  '202612190005_farmapp_sales_performance.sql'
 ];
 const marker = (name) => 'Fieldbook schema migration ' + name.slice(0, 12);
 loadEnvFile(new URL('../.env', import.meta.url));

@@ -51,6 +51,15 @@ export function salesReport(entries: Entry[], interval: Interval) {
     ({ key, label, values: [cents(records, 'sale') / 100] }));
 }
 
+export function dailySalesReport(days: { date: string; total: number }[], interval: Interval) {
+  const groups = new Map<string, number>();
+  for (const day of days) {
+    const key = intervalKey(day.date, interval);
+    groups.set(key, (groups.get(key) ?? 0) + Math.round(day.total * 100));
+  }
+  return [...groups].map(([key, total]) => ({ key, label: intervalLabel(key, interval), values: [total / 100] }));
+}
+
 export function mushroomOutputReport(entries: Entry[], interval: Interval) {
   return groupRecords(entries.filter((entry) => entry.product === 'mushrooms' &&
     ['production', 'sale', 'sample', 'home', 'spoilage'].includes(entry.kind)), interval)

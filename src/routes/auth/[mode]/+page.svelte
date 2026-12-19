@@ -1,5 +1,5 @@
 <script lang="ts">
-  import Brand from '$lib/Brand.svelte';
+  import Brand from '#lib/Brand.svelte';
   import { enhance } from '$app/forms';
   import { ArrowLeft, ArrowRight, Eye, EyeOff, Leaf, ShieldCheck, Wheat } from 'lucide-svelte';
   import type { PageProps } from './$types';
@@ -53,6 +53,8 @@
         <p class="auth-message auth-info" role="status">Sign-in will open once this workspace is connected to Supabase Auth.</p>
       {:else if data.expired}
         <p class="auth-message auth-error" role="alert">This email link could not be used. Request a new link and try again.</p>
+      {:else if data.locked}
+        <p class="auth-message auth-info" role="status">Your workspace locked after 10 minutes of inactivity. Sign in again to continue.</p>
       {:else if data.reset}
         <p class="auth-message auth-info" role="status">Your password was updated. Sign in with your new password.</p>
       {/if}
