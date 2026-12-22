@@ -1,4 +1,4 @@
-import { amount, findProduct, mushroomStock, receiptDate } from './farm';
+import { amountCents, findProduct, mushroomStock, receiptDate } from './farm';
 import type { Entry, ProductId } from './farm';
 
 export const PAGE_SIZE = 10;
@@ -37,7 +37,7 @@ export function groupRecords(entries: Entry[], interval: Interval) {
 }
 
 const cents = (entries: Entry[], kind: 'sale' | 'expense') => entries.reduce((total, entry) =>
-  total + (entry.kind === kind ? Math.round(amount(entry) * 100) : 0), 0);
+  total + (entry.kind === kind ? amountCents(entry) : 0), 0);
 
 export function cashReceipts(entries: Entry[], from: string, to: string) {
   return entries.flatMap((entry) => {
@@ -62,10 +62,10 @@ export function dailySalesReport(days: { date: string; total: number }[], interv
 
 export function mushroomOutputReport(entries: Entry[], interval: Interval) {
   return groupRecords(entries.filter((entry) => entry.product === 'mushrooms' &&
-    ['production', 'sale', 'sample', 'home', 'spoilage'].includes(entry.kind)), interval)
+    ['production', 'sale', 'sample', 'home', 'offcuts', 'drying'].includes(entry.kind)), interval)
     .map(({ key, label, records }) => {
-      const { harvested, sold, samples, home, spoiled } = mushroomStock(records);
-      return { key, label, values: [harvested, sold, samples, home, spoiled] };
+      const { harvested, sold, samples, home, offcuts, drying } = mushroomStock(records);
+      return { key, label, values: [harvested, sold, samples, home, offcuts, drying] };
     });
 }
 

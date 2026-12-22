@@ -3,6 +3,7 @@ import {
   SUPABASE_ANON_KEY, SUPABASE_PUBLISHABLE_KEY, SUPABASE_URL
 } from '$app/env/private';
 import { createServerClient } from '@supabase/ssr';
+import { IDLE_TIMEOUT_MS } from '#lib/session.ts';
 import { randomBytes } from 'node:crypto';
 import { issueIdleCookie, readIdleCookie, sessionContext, sessionId } from '#lib/server/idle-session.ts';
 import type { Handle } from '@sveltejs/kit/hooks';
@@ -16,6 +17,8 @@ export const handle: Handle = async ({ event, resolve }) => {
   const secret = IMLA_SESSION_SECRET || devSecret;
   const secure = event.url.protocol === 'https:';
   const cookie = secure ? '__Host-imla-idle' : 'imla-idle-dev';
+  const credentialCookie = secure ? '__Host-imla-credential' : 'imla-credential-dev';
+  const credentialSecret = sessionContext('credential-setup', secret);
   const cookieOptions = { path: '/', httpOnly: true, sameSite: 'lax' as const, secure };
   const storageKey = url ? 'sb-' + new URL(url).hostname.split('.')[0] + '-auth-token' : '';
   event.locals.supabase = url && key
@@ -42,26 +45,62 @@ export const handle: Handle = async ({ event, resolve }) => {
     const { data: { session } } = await supabase.auth.getSession();
     if (!session || sessionId(session.access_token) !== idle.id) return null;
     const { data: { user } } = await supabase.auth.getUser(session.access_token);
-    return user && idle.expiresAt > Date.now() ? { user, ...idle, context: sessionContext(idle.id, secret) } : null;
+    if (!user || idle.expiresAt <= Date.now()) return null;
+    const { data: expiresAt, error } = await supabase.rpc('farmapp_session_expiry');
+    if (error || typeof expiresAt !== 'number' || expiresAt <= Date.now()) return null;
+    return { user, id: idle.id, expiresAt, context: sessionContext(idle.id, secret) };
   };
-  event.locals.extendActivity = (id) => {
-    const idle = issueIdleCookie(id, secret);
+  const saveActivity = async (id: string, start: boolean) => {
+    if (!supabase || !authReady) return null;
+    const { data: expiresAt, error } = await supabase.rpc('farmapp_touch_session', { start_session: start });
+    if (error || typeof expiresAt !== 'number' || expiresAt <= Date.now()) return null;
+    const idle = issueIdleCookie(id, secret, expiresAt - IDLE_TIMEOUT_MS);
     event.cookies.set(cookie, idle.value, cookieOptions);
-    return idle.expiresAt;
+    if (start) {
+      event.cookies.delete(credentialCookie, cookieOptions);
+    }
+    return expiresAt;
   };
-  event.locals.startActivity = (accessToken) => {
+  event.locals.extendActivity = (id) => saveActivity(id, false);
+  event.locals.startActivity = async (accessToken) => {
     const id = authReady && sessionId(accessToken);
-    if (!id) return false;
-    event.locals.extendActivity(id);
+    return Boolean(id && await saveActivity(id, true));
+  };
+  event.locals.prepareCredential = async (accessToken) => {
+    const id = authReady && sessionId(accessToken);
+    if (!id || !supabase) return false;
+    const { data: allowed, error } = await supabase.rpc('farmapp_staff_access');
+    if (error || allowed !== true) return false;
+    event.cookies.delete(cookie, cookieOptions);
+    event.cookies.delete(credentialCookie, cookieOptions);
+    event.cookies.set(credentialCookie, issueIdleCookie(id, credentialSecret).value, cookieOptions);
     return true;
   };
-  event.locals.endSession = async () => {
+  event.locals.canSetPassword = async () => {
+    if (!authReady || !supabase) return false;
+    const pending = readIdleCookie(event.cookies.get(credentialCookie), credentialSecret);
+    if (!pending) return false;
+    const { data: { session } } = await supabase.auth.getSession();
+    if (!session || sessionId(session.access_token) !== pending.id || pending.expiresAt <= Date.now()) return false;
+    const { data: { user } } = await supabase.auth.getUser(session.access_token);
+    if (!user) return false;
+    const { data } = await supabase.rpc('farmapp_staff_access');
+    return data === true;
+  };
+  event.locals.endSession = async (allSessions = false) => {
     try {
-      if (supabase) await supabase.auth.signOut({ scope: 'local' });
+      if (supabase) {
+        try {
+          await supabase.rpc('farmapp_end_session', { all_sessions: allSessions });
+        } finally {
+          await supabase.auth.signOut({ scope: allSessions ? 'global' : 'local' });
+        }
+      }
     } catch {
       // Clear local cookies even when the provider cannot be reached.
     } finally {
       event.cookies.delete(cookie, cookieOptions);
+      event.cookies.delete(credentialCookie, cookieOptions);
       for (const { name } of event.cookies.getAll()) {
         if (storageKey && (name === storageKey || name.startsWith(storageKey + '.'))) {
           event.cookies.delete(name, cookieOptions);

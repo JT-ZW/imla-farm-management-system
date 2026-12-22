@@ -10,9 +10,8 @@
   let visible = $state(false);
   let content = $derived({
     'sign-in': { title: 'Welcome back', description: 'Sign in to open your farm workspace.', action: 'Sign in' },
-    'sign-up': { title: 'Create your account', description: 'Set up your sign-in for your Imla workspace.', action: 'Create account' },
     'forgot-password': { title: 'Forgot your password?', description: 'Enter your email address to request a password reset link.', action: 'Send reset link' },
-    'reset-password': { title: 'Choose a new password', description: 'Use at least 8 characters for your new password.', action: 'Update password' }
+    'reset-password': { title: 'Choose a new password', description: 'Use at least 12 characters for your new password.', action: 'Update password' }
   }[data.mode]);
   let nextQuery = $derived(data.next === '/' ? '' : '?' + new URLSearchParams({ next: data.next }));
   let submittedEmail = $derived(form && 'email' in form && typeof form.email === 'string' ? form.email : '');
@@ -80,7 +79,7 @@
                   {#if data.mode === 'sign-in'}<a href="/auth/forgot-password">Forgot password?</a>{/if}
                 </div>
                 <div class="auth-password">
-                  <input id="auth-password" type={visible ? 'text' : 'password'} name="password" required minlength={data.mode === 'sign-in' ? undefined : 8} maxlength="256" autocomplete={data.mode === 'sign-in' ? 'current-password' : 'new-password'} placeholder={data.mode === 'sign-in' ? 'Enter your password' : 'At least 8 characters'} />
+                  <input id="auth-password" type={visible ? 'text' : 'password'} name="password" required minlength={data.mode === 'sign-in' ? undefined : 12} maxlength="256" autocomplete={data.mode === 'sign-in' ? 'current-password' : 'new-password'} placeholder={data.mode === 'sign-in' ? 'Enter your password' : 'At least 12 characters'} />
                   <button type="button" aria-label={visible ? 'Hide password' : 'Show password'} onclick={() => visible = !visible}>{#if visible}<EyeOff size={18} />{:else}<Eye size={18} />{/if}</button>
                 </div>
               {/if}
@@ -90,8 +89,7 @@
         {/key}
       {/if}
 
-      {#if data.mode === 'sign-in'}<p class="auth-switch">New to Imla? <a href={'/auth/sign-up' + nextQuery}>Create an account</a></p>
-      {:else if data.mode === 'sign-up'}<p class="auth-switch">Already have an account? <a href={'/auth/sign-in' + nextQuery}>Sign in</a></p>{/if}
+      {#if data.mode === 'sign-in'}<p class="auth-switch">Imla is available to invited staff.</p>{/if}
     </div>
   </section>
 </main>

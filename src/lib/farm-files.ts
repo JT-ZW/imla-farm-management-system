@@ -1,4 +1,4 @@
-import { amount, entryKinds, findProduct, isNonSaleUse, products } from './farm';
+import { amount, amountCents, entryKinds, expenseCategories, findProduct, isNonSaleUse, dryingInput, kgToGrams, mushroomStock, normalizeEntry, products } from './farm';
 import type { Entry, Farm } from './farm';
 
 const object = (value: unknown): value is Record<string, unknown> =>
@@ -23,11 +23,24 @@ export function isEntry(value: unknown): value is Entry {
     (value.paymentType === undefined || (value.kind === 'sale' && (value.paymentType === 'cash' || value.paymentType === 'credit'))) &&
     (value.paidOn === undefined || (value.kind === 'sale' && value.paymentType === 'cash' &&
       isDate(value.paidOn) && value.paidOn >= value.date && nonnegative(value.rate) && value.rate > 0 &&
-      Math.round(value.quantity * value.rate * 100) > 0)) &&
+      amountCents({ quantity: value.quantity, rate: value.rate }) > 0)) &&
     [value.hens, value.cocks, value.eggsSet].every((count) => count === undefined || (nonnegative(count) && Number.isInteger(count))) &&
     (value.kind === 'batch' || value.quantity > 0) &&
-    (value.kind !== 'spoilage' || (value.product === 'mushrooms' && !value.batch)) &&
-    (!isNonSaleUse(value.kind as Entry['kind']) || (value.product === 'mushrooms' && !value.batch &&
+    (!['offcuts', 'drying'].includes(value.kind as string) || (value.product === 'mushrooms' &&
+      value.quantity >= 0.001 && (value.kind !== 'drying' || Boolean(value.batch)))) &&
+    (value.routedKg === undefined || (value.kind === 'offcuts' && !!value.batch &&
+      nonnegative(value.routedKg) && value.routedKg <= value.quantity)) &&
+    (value.driedKg === undefined
+      ? value.driedOn === undefined
+      : (value.kind === 'drying' || value.kind === 'offcuts') && nonnegative(value.driedKg) &&
+        value.driedKg >= 0.001 && value.driedKg <= (value.kind === 'drying' ? value.quantity : Number(value.routedKg)) &&
+        isDate(value.driedOn) && value.driedOn >= value.date) &&
+    (value.dryingId === undefined || (value.kind === 'sale' && value.product === 'mushrooms' &&
+      text(value.dryingId, 100) && !!value.dryingId && value.quantity === 1 && value.unit === 'lot')) &&
+    (value.expenseCategory === undefined || (value.kind === 'expense' &&
+      typeof value.expenseCategory === 'string' && Object.hasOwn(expenseCategories, value.expenseCategory))) &&
+    (value.clientType === undefined || (value.kind === 'sale' && ['corporate', 'individual'].includes(value.clientType as string))) &&
+    (!isNonSaleUse(value.kind as Entry['kind']) || (value.product === 'mushrooms' && (value.kind === 'home' || !value.batch) &&
       value.rate === 0 && Number.isInteger(value.quantity) && Number.isInteger(value.grams) && value.grams > 0)) &&
     (value.kind !== 'sale' || value.product !== 'mushrooms' || (!value.batch && Number.isInteger(value.quantity) && Number.isInteger(value.grams) && value.grams > 0));
 }
@@ -46,7 +59,10 @@ export function readBackup(contents: string): Farm {
 
 export function validateFarm(value: unknown): Farm {
   if (!object(value)) throw new Error('Invalid farm workspace.');
-  const { entries, defaults, currency } = value;
+  const { defaults, currency } = value;
+  const entries: unknown = Array.isArray(value.entries)
+    ? value.entries.map((entry) => object(entry) ? normalizeEntry(entry as Entry) : entry)
+    : value.entries;
   if (!Array.isArray(entries) || !entries.every(isEntry) || !object(defaults) ||
     typeof currency !== 'string' || !['USD', 'ZWG', 'ZAR'].includes(currency) ||
     !Object.entries(defaults).every(([id, setting]) => products.some((item) => item.id === id) &&
@@ -64,7 +80,34 @@ export function validateFarm(value: unknown): Farm {
       throw new Error('The backup contains a broken batch link.');
     }
   }
+  const stockProblem = inventoryError(entries);
+  if (stockProblem) throw new Error(stockProblem);
   return { entries, defaults: defaults as Farm['defaults'], currency };
+}
+
+export function inventoryError(entries: Entry[], checkFresh = true) {
+  const lots = new Map(entries.filter((entry) => dryingInput(entry) > 0).map((entry) => [entry.id, entry]));
+  const sold = new Map<string, number>();
+  const batches = new Map<string, Entry[]>();
+  for (const entry of entries) {
+    if (checkFresh && entry.batch && entry.product === 'mushrooms') {
+      const records = batches.get(entry.batch) ?? [];
+      records.push(entry);
+      batches.set(entry.batch, records);
+    }
+    if (!entry.dryingId) continue;
+    const lot = lots.get(entry.dryingId);
+    if (!lot?.driedOn || !lot.driedKg || entry.date < lot.driedOn) {
+      return 'Choose a drying batch with finished weight recorded on or before the sale date.';
+    }
+    const used = (sold.get(lot.id) ?? 0) + entry.quantity * entry.grams;
+    if (used > kgToGrams(lot.driedKg)) return 'The sales exceed the dried weight available in this batch.';
+    sold.set(lot.id, used);
+  }
+  for (const records of batches.values()) {
+    if (mushroomStock(records).available < 0) return 'The recorded deductions exceed the harvest weight in this mushroom batch.';
+  }
+  return '';
 }
 
 function csvValue(value: string | number) {
@@ -74,16 +117,17 @@ function csvValue(value: string | number) {
 
 export function recordsCsv(entries: Entry[], allEntries: Entry[], currency: string) {
   const recordsById = new Map(allEntries.map((entry) => [entry.id, entry]));
-  const header = ['Record ID', 'Date', 'Product', 'Type', 'Name', 'Batch ID', 'Batch name', 'Quantity', 'Unit', 'Pack grams', 'Unit price', 'Total', 'Currency', 'Breeding hens', 'Breeding cocks', 'Eggs set', 'Notes', 'Sale payment type', 'Credit payment date'];
+  const header = ['Record ID', 'Date', 'Product', 'Type', 'Name', 'Batch ID', 'Batch name', 'Quantity', 'Unit', 'Pack grams', 'Unit price', 'Total', 'Currency', 'Breeding hens', 'Breeding cocks', 'Eggs set', 'Notes', 'Sale payment type', 'Credit payment date', 'Client type', 'Drying batch ID', 'Fresh weight sent to drying (kg)', 'Dried weight (kg)', 'Drying completed on', 'Dried sale weight (kg)', 'Expense category'];
   const rows = entries.map((entry) => {
     const financial = entry.kind === 'sale' || entry.kind === 'expense';
     const product = findProduct(entry.product);
     const unit = entry.kind === 'sale' || isNonSaleUse(entry.kind) ? entry.unit ?? product.saleUnit : entry.kind === 'production' ? product.unit :
-      entry.kind === 'growth' || entry.kind === 'spoilage' ? 'kg' : '';
+      ['growth', 'offcuts', 'drying'].includes(entry.kind) ? 'kg' : '';
     return [entry.id, entry.date, product.name, entry.kind, entry.label, entry.batch,
       recordsById.get(entry.batch)?.label ?? '', entry.quantity, unit, entry.grams || '',
       financial ? entry.rate : '', financial ? amount(entry) : '', financial ? currency : '',
-      entry.hens ?? '', entry.cocks ?? '', entry.eggsSet ?? '', entry.notes, entry.kind === 'sale' ? entry.paymentType ?? 'cash' : '', entry.paidOn ?? ''];
+      entry.hens ?? '', entry.cocks ?? '', entry.eggsSet ?? '', entry.notes, entry.kind === 'sale' ? entry.paymentType ?? 'cash' : '', entry.paidOn ?? '', entry.clientType ?? '', entry.dryingId ?? '', dryingInput(entry) || '', entry.driedKg ?? '', entry.driedOn ?? '', entry.dryingId ? entry.grams / 1000 : '',
+      entry.expenseCategory ? expenseCategories[entry.expenseCategory] : ''];
   });
   return '\uFEFF' + [header, ...rows].map((row) => row.map(csvValue).join(',')).join('\r\n') + '\r\n';
 }

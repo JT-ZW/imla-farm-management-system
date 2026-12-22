@@ -6,8 +6,10 @@ export const products = [
 ] as const;
 
 export type ProductId = typeof products[number]['id'];
-export const entryKinds = ['sale', 'expense', 'production', 'batch', 'growth', 'spoilage', 'sample', 'home'] as const;
+export const entryKinds = ['sale', 'expense', 'production', 'batch', 'growth', 'offcuts', 'drying', 'sample', 'home'] as const;
 export type Kind = typeof entryKinds[number];
+export const expenseCategories = { capital: 'Capital', operational: 'Operational' } as const;
+export type ExpenseCategory = keyof typeof expenseCategories;
 export type PaymentType = 'cash' | 'credit';
 export const isNonSaleUse = (kind: Kind) => kind === 'sample' || kind === 'home';
 export type Entry = {
@@ -24,6 +26,12 @@ export type Entry = {
   unit?: string;
   paymentType?: PaymentType;
   paidOn?: string;
+  expenseCategory?: ExpenseCategory;
+  clientType?: 'corporate' | 'individual';
+  routedKg?: number;
+  driedKg?: number;
+  driedOn?: string;
+  dryingId?: string;
   hens?: number;
   cocks?: number;
   eggsSet?: number;
@@ -34,7 +42,23 @@ export type FarmSnapshot = { farm: Farm; revision: number };
 
 export const emptyFarm = (): Farm => ({ entries: [], defaults: {}, currency: 'USD' });
 export const findProduct = (id: ProductId) => products.find((product) => product.id === id)!;
-export const amount = (entry: Entry) => Math.round(entry.quantity * entry.rate * 100) / 100;
+function decimalParts(value: number) {
+  const [mantissa, exponent = '0'] = value.toString().split('e');
+  const [whole, fraction = ''] = mantissa.split('.');
+  return { integer: BigInt(whole + fraction), scale: fraction.length - Number(exponent) };
+}
+
+export function amountCents(entry: Pick<Entry, 'quantity' | 'rate'>) {
+  const quantity = decimalParts(entry.quantity);
+  const rate = decimalParts(entry.rate);
+  const product = quantity.integer * rate.integer;
+  const places = quantity.scale + rate.scale - 2;
+  if (places <= 0) return Number(product * 10n ** BigInt(-places));
+  const divisor = 10n ** BigInt(places);
+  return Number((product + divisor / 2n) / divisor);
+}
+
+export const amount = (entry: Entry) => amountCents(entry) / 100;
 export const receiptDate = (entry: Entry) => entry.kind === 'sale' && entry.paymentType !== 'credit'
   ? entry.paidOn ?? entry.date : null;
 export const sum = (entries: Entry[], value: (entry: Entry) => number) =>
@@ -49,22 +73,39 @@ export const farmStorageKey = (accountId: string) => accountId === 'local' ? leg
 
 export function loadFarm(accountId: string): Farm {
   const stored = localStorage.getItem(farmStorageKey(accountId));
-  return stored ? JSON.parse(stored) : emptyFarm();
+  if (!stored) return emptyFarm();
+  const farm = JSON.parse(stored) as Farm;
+  return { ...farm, entries: farm.entries.map(normalizeEntry) };
 }
 
 export function saveFarm(accountId: string, farm: Farm) {
   localStorage.setItem(farmStorageKey(accountId), JSON.stringify(farm));
 }
 
+export function normalizeEntry(entry: Entry): Entry {
+  if ((entry.kind as string) !== 'spoilage') return entry;
+  return { ...entry, kind: 'offcuts', label: entry.label === 'Mushroom spoilage' ? 'Mushroom offcuts' : entry.label };
+}
+
+export const dryingInput = (entry: Entry) => entry.kind === 'drying' ? entry.quantity :
+  entry.kind === 'offcuts' ? entry.routedKg ?? 0 : 0;
+export const kgToGrams = (kg: number) => Math.round(kg * 1000);
+
 export function mushroomStock(entries: Entry[]) {
   const mushrooms = entries.filter((entry) => entry.product === 'mushrooms');
-  const harvested = sum(mushrooms, (entry) => entry.kind === 'production' ? Math.round(entry.quantity * 1000) : 0);
-  const sold = sum(mushrooms, (entry) => entry.kind === 'sale' ? entry.quantity * entry.grams : 0);
-  const spoiled = sum(mushrooms, (entry) => entry.kind === 'spoilage' ? Math.round(entry.quantity * 1000) : 0);
+  const harvested = sum(mushrooms, (entry) => entry.kind === 'production' ? kgToGrams(entry.quantity) : 0);
+  const sold = sum(mushrooms, (entry) => entry.kind === 'sale' && !entry.dryingId ? entry.quantity * entry.grams : 0);
+  const offcuts = sum(mushrooms, (entry) => entry.kind === 'offcuts' ? kgToGrams(entry.quantity) : 0);
+  const offcutsHome = sum(mushrooms, (entry) => entry.kind === 'offcuts' && entry.batch
+    ? kgToGrams(entry.quantity) - kgToGrams(entry.routedKg ?? 0) : 0);
   const samples = sum(mushrooms, (entry) => entry.kind === 'sample' ? entry.quantity * entry.grams : 0);
   const home = sum(mushrooms, (entry) => entry.kind === 'home' ? entry.quantity * entry.grams : 0);
-  return { harvested: harvested / 1000, sold: sold / 1000, spoiled: spoiled / 1000, samples: samples / 1000, home: home / 1000,
-    available: (harvested - sold - spoiled - samples - home) / 1000 };
+  const drying = sum(mushrooms, (entry) => entry.kind === 'drying' ? kgToGrams(entry.quantity) : 0);
+  const driedAvailable = sum(mushrooms, (entry) => kgToGrams(entry.driedKg ?? 0) -
+    (entry.dryingId ? entry.quantity * entry.grams : 0));
+  return { harvested: harvested / 1000, sold: sold / 1000, offcuts: offcuts / 1000, offcutsHome: offcutsHome / 1000,
+    samples: samples / 1000, home: home / 1000, drying: drying / 1000, driedAvailable: driedAvailable / 1000,
+    available: (harvested - sold - offcuts - samples - home - drying) / 1000 };
 }
 
 export function batchTotals(entries: Entry[]) {

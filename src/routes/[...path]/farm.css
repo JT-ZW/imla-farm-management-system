@@ -147,8 +147,6 @@ dialog::backdrop { background: #002748a6; }
 .record-filters select { max-width: 194px; text-overflow: ellipsis; }
 .search input { appearance: none; border: 0; padding: 6px 0; width: min(170px, 48vw); min-height: 35px; background: transparent; }
 .custom-range { margin-bottom: 15px; }
-.custom-range label { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 13px; font-weight: 650; color: var(--muted); }
-.custom-range input { border: 1px solid #d6e0d5; border-radius: 7px; background: #fff; padding: 7px; color: var(--ink); max-width: 100%; }
 .batch-links { justify-content: space-between; margin: 0 0 12px; }
 .batch-links a { display: inline-flex; align-items: center; gap: 5px; color: var(--green); font-size: 13px; font-weight: 700; }
 .batch-notes { margin: 0 0 14px; color: var(--muted); font-size: 14px; white-space: pre-wrap; overflow-wrap: anywhere; }

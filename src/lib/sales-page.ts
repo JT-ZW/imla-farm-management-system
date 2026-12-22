@@ -9,6 +9,8 @@ export type SalesPage = {
   revision: number; currency: string; defaults: Farm['defaults']; total: number; start: number;
   rows: Entry[]; batches: Entry[]; daily: { date: string; total: number; zeroCount: number }[];
   mushroomAvailable: number;
+  dryingLots: Entry[];
+  driedSoldGrams: Record<string, number>;
 };
 
 export function initialSalesQuery(product: string, credit: boolean): SalesQuery {
@@ -17,5 +19,5 @@ export function initialSalesQuery(product: string, credit: boolean): SalesQuery 
 }
 
 export function salesSnapshot(page: SalesPage) {
-  return { revision: page.revision, farm: { entries: [...page.batches, ...page.rows], currency: page.currency, defaults: page.defaults } };
+  return { revision: page.revision, farm: { entries: [...page.batches, ...(page.dryingLots ?? []), ...page.rows], currency: page.currency, defaults: page.defaults } };
 }

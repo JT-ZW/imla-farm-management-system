@@ -22,6 +22,7 @@ export const PUT: RequestHandler = async ({ locals, request, url }) => {
   const { data, error } = await supabase.rpc('farmapp_save_workspace', {
     expected_revision: revision, workspace_data: farm
   });
+  if (error?.code === '42501') return json({ message: 'Your session expired. Sign in again before saving.' }, { status: 401 });
   if (error?.code === '40001') {
     return json({ message: 'This workspace changed in another tab or device. Refresh before saving again.' }, { status: 409 });
   }
@@ -37,15 +38,23 @@ export const PATCH: RequestHandler = async ({ locals, request, url }) => {
   }
   const body = await request.json().catch(() => null);
   if (!body || !Number.isInteger(body.revision) || body.revision < 0 || body.revision > 2147483646 ||
+    typeof body.creating !== 'boolean' ||
     !(body.removeId === undefined
-      ? isEntry(body.entry) && body.entry.kind === 'sale'
-      : body.entry === undefined && typeof body.removeId === 'string' && body.removeId.length > 0 && body.removeId.length <= 100)) {
-    return json({ message: 'Invalid sale details.' }, { status: 400 });
+      ? isEntry(body.entry)
+      : !body.creating && body.entry === undefined && typeof body.removeId === 'string' && body.removeId.length > 0 && body.removeId.length <= 100)) {
+    return json({ message: 'Invalid record details.' }, { status: 400 });
   }
-  const { data, error } = await locals.supabase.rpc('farmapp_save_sale', {
-    expected_revision: body.revision, sale_data: body.entry ?? null, remove_id: body.removeId ?? null
+  const { data, error } = await locals.supabase.rpc('farmapp_save_record', {
+    expected_revision: body.revision, record_data: body.entry ?? null, remove_id: body.removeId ?? null, creating: body.creating
   });
-  if (error?.code === '40001') return json({ message: 'This workspace changed in another tab or device. Refresh before saving again.' }, { status: 409 });
-  if (error) return json({ message: 'Could not save the sale. Check the sale details and try again.' }, { status: 503 });
+  if (error?.code === '42501') return json({ message: 'Your session expired. Sign in again before saving.' }, { status: 401 });
+  if (error?.code === '40001') return json({ message: 'This record changed in another tab or device. Refresh before saving again.' }, { status: 409 });
+  if (error?.code === '23514' && body.entry?.dryingId) {
+    return json({ message: 'Check the drying completion date and available dried stock for this sale.' }, { status: 400 });
+  }
+  if (error?.code === '23503' || error?.code === '23514') {
+    return json({ message: 'This change conflicts with linked records or stock totals.' }, { status: 400 });
+  }
+  if (error) return json({ message: 'Could not save the record. Try again.' }, { status: 503 });
   return json({ revision: data });
 };

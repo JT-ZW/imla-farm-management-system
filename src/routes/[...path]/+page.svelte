@@ -1,21 +1,24 @@
 <script lang="ts">
   import { onMount, tick, untrack } from 'svelte';
+  import { invalidateAll } from '$app/navigation';
   import { page } from '$app/state';
   import {
     Activity, ArrowRight, ArrowUpRight, CalendarDays, Carrot, ChartNoAxesCombined,
     ChevronDown, ChevronLeft, ChevronRight, ClipboardList, Download, Egg, Feather, LayoutGrid,
     Leaf, LogOut, Menu, Package, Plus, Receipt, Search, Settings, ShoppingBasket, Sprout, Trash2, Wallet, Wheat, X
   } from 'lucide-svelte';
-  import { amount, batchTotals, dateKey, emptyFarm, farmStorageKey, findProduct, isNonSaleUse, legacyFarmKey, loadFarm, mushroomStock, products, receiptDate, saveFarm, sum } from '#lib/farm.ts';
+  import { amount, batchTotals, dateKey, dryingInput, emptyFarm, expenseCategories, farmStorageKey, findProduct, isNonSaleUse, legacyFarmKey, loadFarm, mushroomStock, products, receiptDate, saveFarm, sum } from '#lib/farm.ts';
   import { cashReceipts, dailySalesReport, financialReport, mushroomOutputReport, otherOutputReport, PAGE_SIZE, salesReport } from '#lib/farm-reports.ts';
   import { salesSnapshot } from '#lib/sales-page.ts';
   import type { SalesPage, SalesQuery } from '#lib/sales-page.ts';
   import type { Interval } from '#lib/farm-reports.ts';
   import Brand from '#lib/Brand.svelte';
+  import DatePicker from '#lib/DatePicker.svelte';
+  import ExpenseOverview from '#lib/ExpenseOverview.svelte';
   import ReportChart from '#lib/ReportChart.svelte';
   import WorkspaceSettings from '#lib/WorkspaceSettings.svelte';
   import { watchIdle } from '#lib/idle-guard.ts';
-  import { makeBackup, readBackup, recordsCsv, validateFarm } from '#lib/farm-files.ts';
+  import { makeBackup, readBackup, inventoryError, isEntry, recordsCsv, validateFarm } from '#lib/farm-files.ts';
   import type { Entry, Farm, Kind, PaymentType, ProductId } from '#lib/farm.ts';
   import type { PageProps } from './$types';
   import './farm.css';
@@ -28,7 +31,8 @@
     expense: { label: 'Expense', plural: 'Expenses', icon: Receipt, color: 'amber' },
     production: { label: 'Production', plural: 'Production', icon: Wheat, color: 'lime' },
     batch: { label: 'Batch', plural: 'Batches', icon: Sprout, color: 'sage' },
-    spoilage: { label: 'Spoilage', plural: 'Spoilage', icon: Trash2, color: 'rose' },
+    drying: { label: 'Drying batch', plural: 'Drying batches', icon: Package, color: 'sage' },
+    offcuts: { label: 'Offcuts', plural: 'Offcuts', icon: Trash2, color: 'rose' },
     sample: { label: 'Sample', plural: 'Samples', icon: Package, color: 'lime' },
     home: { label: 'Home intake', plural: 'Home intake', icon: Leaf, color: 'sage' },
     growth: { label: 'Growth check', plural: 'Growth checks', icon: Activity, color: 'rose' }
@@ -41,7 +45,7 @@
     { title: 'Expenses', path: '/expenses', icon: Receipt },
     { title: 'Financials', path: '/financials', icon: ChartNoAxesCombined }
   ];
-  const sections: Record<string, Kind[]> = { sales: ['sale'], 'credit-sales': ['sale'], expenses: ['expense'], production: ['production', 'batch', 'growth', 'spoilage', 'sample', 'home'], batches: ['batch'], financials: ['sale', 'expense'] };
+  const sections: Record<string, Kind[]> = { sales: ['sale'], 'credit-sales': ['sale'], expenses: ['expense'], production: ['production', 'batch', 'growth', 'offcuts', 'drying', 'sample', 'home'], batches: ['batch'], financials: ['sale', 'expense'] };
   let farm = $state<Farm>(untrack(() => data.snapshot?.farm ?? emptyFarm()));
   let revision = $state(untrack(() => data.snapshot?.revision ?? 0));
   let remoteSales = $state<SalesPage | null>(untrack(() => data.salesPage));
@@ -49,6 +53,7 @@
   let salesRefresh = $state(0);
   let salesLoading = $state(false);
   let salesError = $state('');
+  let newRecordId = '';
   let formRevision = 0;
   let saving = $state(false);
   let saveError = $state('');
@@ -107,7 +112,8 @@
   let revenue = $derived(sum(collectedSales, amount));
   let spending = $derived(sum(expenses, amount));
   let batches = $derived(scoped.filter((entry) => entry.kind === 'batch'));
-  let batchEntries = $derived(batchDetail ? scoped.filter((entry) => entry.batch === batchDetail?.id) : []);
+  let batchEntries = $derived(batchDetail ? scoped.filter((entry) => entry.batch === batchDetail?.id ||
+    (!!entry.dryingId && entryIndex.get(entry.dryingId)?.batch === batchDetail?.id)) : []);
   let totals = $derived(batchTotals(batchEntries));
   let mushroomInventory = $derived(mushroomStock(farm.entries));
   let entryIndex = $derived(new Map(farm.entries.map((entry) => [entry.id, entry])));
@@ -118,11 +124,13 @@
   }) : inPeriod);
   let rows = $derived((batchDetail ? batchEntries : batchList ? batches : datedRows.filter((entry) =>
     section === 'overview' ? entry.kind !== 'batch' : sections[section]?.includes(entry.kind)))
-    .filter((entry) => (!batchFilter || entry.batch === batchFilter || entry.id === batchFilter) &&
+    .filter((entry) => (!batchFilter || entry.batch === batchFilter || entry.id === batchFilter ||
+      (!!entry.dryingId && entryIndex.get(entry.dryingId)?.batch === batchFilter)) &&
       (section !== 'credit-sales' || entry.paymentType === 'credit') &&
       (section !== 'financials' || entry.kind !== 'sale' || receiptDate(entry) !== null) &&
       (section !== 'sales' || saleFilter === 'all' || (entry.paymentType ?? 'cash') === saleFilter) &&
-      [entry.label, entry.notes, findProduct(entry.product).name, entryIndex.get(entry.batch)?.label ?? '']
+      [entry.label, entry.notes, entry.clientType ?? '',
+        entry.kind === 'expense' ? entry.expenseCategory ?? 'uncategorised' : '', entry.dryingId ? 'dried' : '', findProduct(entry.product).name, entryIndex.get(entry.batch)?.label ?? '']
         .some((value) => value.toLocaleLowerCase().includes(recordQuery.trim().toLocaleLowerCase())))
     .slice().sort((a, b) => sortDirection === 'newest' ? tableDate(b).localeCompare(tableDate(a)) : tableDate(a).localeCompare(tableDate(b))));
   let pageStart = $derived(Math.min(tablePage, Math.max(0, Math.ceil(rows.length / PAGE_SIZE) - 1)) * PAGE_SIZE);
@@ -141,15 +149,30 @@
   let otherOutput = $derived(outputProduct.id === 'mushrooms' ? [] : otherOutputReport(inPeriod, outputProduct.id, outputInterval));
   let financials = $derived(financialReport([...collectedSales, ...expenses], financeInterval));
   let selectedProduct = $derived(form ? findProduct(form.product) : null);
-  let projectedStock = $derived(form?.product === 'mushrooms' && (form.kind === 'sale' || form.kind === 'spoilage' || isNonSaleUse(form.kind))
-    ? pagedSales && remoteSales
-      ? remoteSales.mushroomAvailable + ((entryIndex.get(form.id)?.quantity ?? 0) * (entryIndex.get(form.id)?.grams ?? 0)
-        - (form.quantity || 0) * (form.grams || 0)) / 1000
-      : mushroomStock([...farm.entries.filter((entry) => entry.id !== form?.id), {
+  let dryingLots = $derived(pagedSales ? remoteSales?.dryingLots ?? [] :
+    farm.entries.filter((entry) => !!entry.driedOn && dryingInput(entry) > 0));
+  let selectedLot = $derived(dryingLots.find((entry) => entry.id === form?.dryingId));
+  let projectedStock = $derived.by(() => {
+    if (form?.product !== 'mushrooms' || !['sale', 'offcuts', 'drying', 'sample', 'home'].includes(form.kind)) return null;
+    const previous = entryIndex.get(form.id);
+    const weight = (form.quantity || 0) * (form.grams || 0);
+    if (form.dryingId) {
+      if (!selectedLot) return null;
+      const used = pagedSales ? remoteSales?.driedSoldGrams?.[selectedLot.id] ?? 0 :
+        sum(farm.entries.filter((entry) => entry.dryingId === selectedLot?.id), (entry) => entry.quantity * entry.grams);
+      const original = previous?.dryingId === selectedLot.id && previous ? previous.quantity * previous.grams : 0;
+      return (Math.round((selectedLot.driedKg ?? 0) * 1000) - used + original - weight) / 1000;
+    }
+    if (pagedSales && remoteSales) {
+      return remoteSales.mushroomAvailable + (previous && !previous.dryingId ? previous.quantity * previous.grams : 0) / 1000 - weight / 1000;
+    }
+    return mushroomStock([...farm.entries.filter((entry) => entry.id !== form?.id), {
       ...form, quantity: form.quantity || 0, grams: form.grams || 0
-    }]).available : null);
+    }]).available;
+  });
   let batchOptions = $derived(farm.entries.filter((entry) => entry.kind === 'batch' && entry.product === form?.product));
   let requiresBatch = $derived(!!form && (form.kind === 'production' || form.kind === 'growth' ||
+    ((form.kind === 'offcuts' || form.kind === 'home') && (!form.id || !!form.batch || !!form.routedKg)) || form.kind === 'drying' ||
     (form.product === 'chicks' && form.kind === 'sale' && (!form.id || !!form.batch))));
   let points = $derived(makeChart(chartMode === 'sales' ? collectedSales : expenses, dateStart, dateEnd));
   let chartMax = $derived(Math.max(10, Math.ceil(Math.max(...points.map((point) => point.total)) / 40) * 40));
@@ -366,7 +389,7 @@
     feedback = { phase: 'confirm', title, message, action };
   }
 
-  async function persist(next: Farm, progress: string, success: string, sale?: { entry: Entry } | { removeId: string }) {
+  async function persist(next: Farm, progress: string, success: string, change?: { entry: Entry; creating: boolean } | { removeId: string; creating: false }) {
     if (saving) return false;
     if (storageError) {
       feedback = { phase: 'error', title: 'Could not save changes', message: storageError };
@@ -376,14 +399,22 @@
     feedback = { phase: 'progress', title: progress, message: 'Please wait while Imla saves your changes.' };
     saving = true;
     try {
+      if (!pagedSales) {
+        const problem = inventoryError(next.entries);
+        if (problem) {
+          saveError = problem;
+          feedback = { phase: 'error', title: 'Could not save changes', message: problem };
+          return false;
+        }
+      }
       if (data.local) {
         saveFarm(data.accountId, next);
       } else {
-        if (pagedSales && !sale) throw Error('A sales page cannot replace the workspace.');
+        if (pagedSales && !change) throw Error('A sales page cannot replace the workspace.');
         const response = await fetch('/api/farm', {
-          method: sale ? 'PATCH' : 'PUT',
+          method: change ? 'PATCH' : 'PUT',
           headers: { 'content-type': 'application/json', 'x-imla-session': initialContext ?? '' },
-          body: JSON.stringify(sale ? { revision: formRevision, ...sale } : { revision, farm: next })
+          body: JSON.stringify(change ? { revision: formRevision, ...change } : { revision, farm: next })
         });
         const result = await response.json();
         if (!response.ok) {
@@ -391,6 +422,16 @@
           saveError = result.message || 'Imla could not save your changes.';
           feedback = { phase: 'error', title: 'Could not save changes', message: saveError };
           return false;
+        }
+        if (change && !pagedSales && result.revision > revision + 1) {
+          try {
+            await invalidateAll();
+            if (revision < result.revision) throw Error('Workspace did not refresh');
+          } catch {
+            storageError = 'The record was saved. Reload to see changes from other tabs before saving again.';
+          }
+          feedback = { phase: 'success', title: success, message: storageError };
+          return true;
         }
         revision = result.revision;
       }
@@ -434,6 +475,7 @@
   function applyProductDefaults(entry: Entry) {
     const settings = farm.defaults[entry.product];
     entry.batch = '';
+    entry.dryingId = undefined;
     entry.rate = entry.kind === 'sale' ? settings?.price ?? 0 : 0;
     entry.grams = (entry.kind === 'sale' || isNonSaleUse(entry.kind)) && entry.product === 'mushrooms' ? settings?.grams ?? 200 : 0;
     entry.unit = entry.kind === 'sale' ? settings?.unit ?? findProduct(entry.product).saleUnit :
@@ -443,19 +485,26 @@
   async function openForm(kind: Kind, existing?: Entry, parent?: Entry) {
     if (!ready || saving || dialog.open) return;
     const entry: Entry = existing ? { ...existing } : {
-      id: '', kind, product: isNonSaleUse(kind) ? 'mushrooms' : parent?.product ?? product?.id ?? (productFilter as ProductId || 'mushrooms'), date: today,
+      id: '', kind, product: isNonSaleUse(kind) || kind === 'offcuts' || kind === 'drying' ? 'mushrooms' : parent?.product ?? product?.id ?? (productFilter as ProductId || 'mushrooms'), date: today,
       label: '', quantity: 1, rate: 0, grams: 0, batch: '', notes: ''
     };
     if (!existing) {
       applyProductDefaults(entry);
       if (parent) entry.batch = parent.id;
       if (kind === 'production' && entry.product === 'mushrooms') entry.label = 'Mushroom harvest';
-      if (kind === 'spoilage') entry.label = 'Mushroom spoilage';
+      if (kind === 'drying') entry.label = 'Mushroom drying batch';
+      if (kind === 'offcuts') entry.label = 'Mushroom offcuts';
       if (isNonSaleUse(kind)) entry.label = kind === 'sample' ? 'Mushroom samples' : 'Mushrooms for home';
       if (kind === 'sale' && (product || productFilter)) entry.label = findProduct(entry.product).name + ' sale';
     }
+    if (kind === 'home') {
+      entry.grams *= entry.quantity;
+      entry.quantity = 1;
+      entry.unit = 'intake';
+    }
     if (kind === 'sale') entry.paymentType ??= !existing && section === 'credit-sales' ? 'credit' : 'cash';
     form = entry;
+    newRecordId = existing ? '' : crypto.randomUUID();
     formRevision = revision;
     recordingPayment = false;
     formError = '';
@@ -472,7 +521,7 @@
     const sale = form && entryIndex.get(form.id);
     if (!sale || sale.paymentType !== 'credit') return;
     paymentDate = today;
-    paymentRate = amount(sale) > 0 ? sale.rate : farm.defaults[sale.product]?.price ?? 0;
+    paymentRate = amount(sale) > 0 ? sale.rate : (sale.dryingId ? 0 : farm.defaults[sale.product]?.price ?? 0);
     formError = '';
     recordingPayment = true;
   }
@@ -492,7 +541,7 @@
       return;
     }
     if (await persist({ ...farm, entries: farm.entries.map((entry) => entry.id === sale.id ? settled : entry) },
-      'Recording payment', 'Payment recorded. The sale is now in Cash Sales.', { entry: settled })) {
+      'Recording payment', 'Payment recorded. The sale is now in Cash Sales.', { entry: settled, creating: false })) {
       tablePage = 0;
       closeForm();
     } else formError = saveError || storageError;
@@ -503,6 +552,20 @@
     if (!form) return;
     const entry = { ...form, label: form.label.trim(), notes: form.notes.trim(), unit: form.unit?.trim(),
       rate: form.kind === 'sale' ? form.rate ?? 0 : form.rate };
+    if (entry.kind === 'offcuts' && !entry.routedKg) entry.routedKg = undefined;
+    if (entry.driedKg !== undefined && !entry.driedOn) {
+      formError = 'Enter the date drying finished.';
+      return;
+    }
+    if (entry.driedKg === undefined) entry.driedOn = undefined;
+    if ((entry.driedOn && entry.driedOn > today) || !isEntry({ ...entry, id: entry.id || 'new' })) {
+      formError = 'Check the dates and weights. Dried weight must be within the weight sent to drying.';
+      return;
+    }
+    if (entry.dryingId && (!selectedLot?.driedOn || entry.date < selectedLot.driedOn || projectedStock === null || projectedStock < 0)) {
+      formError = 'Choose a finished drying batch with enough dried weight available on the sale date.';
+      return;
+    }
     if (!entry.label || (entry.kind === 'sale' && !entry.unit)) {
       formError = 'Enter a name and any required unit.';
       return;
@@ -524,6 +587,12 @@
       formError = 'A linked record predates this start date.';
       return;
     }
+    if (entry.kind === 'sale' && !entry.dryingId && projectedStock !== null && projectedStock < 0) {
+      const priceNote = entry.rate === 0 ? ' The sale price is zero.' : '';
+      confirmAction('Save with negative fresh stock?', 'This sale will leave fresh stock at ' +
+        formatWeight(projectedStock) + '.' + priceNote, 'Save sale', () => { void saveEntry(entry); });
+      return;
+    }
     if (entry.kind === 'sale' && entry.rate === 0) {
       confirmAction('Save this sale at zero?', 'The unit price is blank or zero. This sale will reduce stock and have a total of ' +
         formatMoney(0) + '.', 'Save at zero', () => { void saveEntry(entry); });
@@ -534,12 +603,12 @@
 
   async function saveEntry(entry: Entry) {
     const editing = !!entry.id;
-    if (!editing) entry.id = crypto.randomUUID();
+    if (!editing) entry.id = newRecordId;
     const entries = editing
       ? farm.entries.map((item) => item.id === entry.id ? entry : item)
       : [...farm.entries, entry];
     if (await persist({ ...farm, entries }, editing ? 'Updating record' : 'Creating record', kinds[entry.kind].label + ' saved.',
-      entry.kind === 'sale' ? { entry } : undefined)) {
+      { entry, creating: !editing })) {
       tablePage = 0;
       closeForm();
     } else formError = saveError || storageError;
@@ -553,7 +622,7 @@
       return;
     }
     if (await persist({ ...farm, entries: farm.entries.filter((entry) => entry.id !== form?.id) }, 'Deleting record', 'Record deleted.',
-      form.kind === 'sale' ? { removeId: form.id } : undefined)) {
+      { removeId: form.id, creating: false })) {
       tablePage = 0;
       closeForm();
     } else formError = saveError || storageError;
@@ -567,7 +636,20 @@
   }
 
   function recordDetail(entry: Entry) {
-    if (entry.kind === 'sale' || isNonSaleUse(entry.kind)) return formatNumber(entry.quantity) + ' × ' + (entry.grams ? entry.grams + ' g ' : '') + (entry.unit ?? findProduct(entry.product).saleUnit) +
+    if (entry.kind === 'expense') return [
+      entry.expenseCategory ? expenseCategories[entry.expenseCategory] : 'Uncategorised',
+      entryIndex.get(entry.batch)?.label
+    ].filter(Boolean).join(' \u00b7 ');
+    if (entry.kind === 'home') return entryIndex.get(entry.batch)?.label ?? '';
+    if (entry.dryingId) return formatWeight(entry.grams / 1000) + ' dried' +
+      (entry.clientType ? ' \u00b7 ' + entry.clientType : '') + ' \u00b7 ' + (entryIndex.get(entry.dryingId)?.label ?? '');
+    if (entry.kind === 'drying' || entry.kind === 'offcuts') return [
+      entryIndex.get(entry.batch)?.label,
+      dryingInput(entry) ? formatWeight(dryingInput(entry)) + ' sent to drying' : '',
+      entry.driedKg ? formatWeight(entry.driedKg) + ' dried' : '',
+      entry.kind === 'offcuts' && entry.batch ? formatWeight(entry.quantity - (entry.routedKg ?? 0)) + ' for home' : ''
+    ].filter(Boolean).join(' \u00b7 ');
+    if (entry.kind === 'sale' || isNonSaleUse(entry.kind)) return formatNumber(entry.quantity) + ' × ' + (entry.grams ? entry.grams + ' g ' : '') + (entry.unit ?? findProduct(entry.product).saleUnit) + (entry.clientType ? ' \u00b7 ' + entry.clientType : '') +
       (entry.kind === 'sale' ? (entry.paymentType === 'credit' ? ' · Credit' : ' · Cash') : '');
     if (entry.batch) return entryIndex.get(entry.batch)?.label ?? '';
     return '';
@@ -626,6 +708,11 @@
           }}><option value="30">Last 30 days</option><option value="7">Last 7 days</option><option value="90">Last 90 days</option><option value="all">All time</option><option value="custom">Custom dates</option></select><ChevronDown size={14} /></label>{/if}
           {#if batchDetail}
             <button class="quiet" onclick={() => openForm('expense', undefined, batchDetail)}><Plus size={17} /> Add expense</button>
+            {#if product?.id === 'mushrooms'}
+              <button class="quiet" onclick={() => openForm('offcuts', undefined, batchDetail)}><Plus size={16} /> Record offcuts</button>
+              <button class="quiet" onclick={() => openForm('home', undefined, batchDetail)}><Plus size={16} /> Record home intake</button>
+              <button class="quiet" onclick={() => openForm('drying', undefined, batchDetail)}><Plus size={16} /> Start drying</button>
+            {/if}
             {#if product?.id === 'broilers'}<button class="quiet" onclick={() => openForm('growth', undefined, batchDetail)}><Plus size={17} /> Growth check</button>{/if}
             <button class="primary" onclick={() => openForm('production', undefined, batchDetail)}><Plus size={18} /> {product?.id === 'mushrooms' ? 'Record harvest' : 'Record production'}</button>
           {:else if section === 'financials'}
@@ -647,8 +734,8 @@
 
     {#if valid && reportPeriod === 'custom' && section !== 'batches' && section !== 'settings'}
       <div class="custom-range">
-        <label>From <input type="date" aria-label="From date" max={customEnd || today} bind:value={customStart} oninput={() => tablePage = 0} /></label>
-        <label>To <input type="date" aria-label="To date" min={customStart || undefined} max={today} bind:value={customEnd} oninput={() => tablePage = 0} /></label>
+        <DatePicker label="From" {today} max={customEnd || today} bind:value={customStart} onchange={() => tablePage = 0} compact />
+        <DatePicker label="To" {today} min={customStart || undefined} max={today} bind:value={customEnd} onchange={() => tablePage = 0} compact />
       </div>
     {/if}
 
@@ -668,20 +755,23 @@
 
     {#if valid && product?.id === 'mushrooms' && (section === 'overview' || section === 'production')}
       <section class="panel stock-panel">
-        <div class="panel-heading"><div><h2>Mushroom stock</h2><p>All-time harvests less sales, samples, home intake, and spoilage</p></div>
+        <div class="panel-heading"><div><h2>Mushroom stock</h2><p>Fresh and dried inventory across all mushroom batches</p></div>
           <div class="table-actions">
             <button class="quiet" onclick={() => openForm('sample')}><Plus size={16} /> Record sample</button>
             <button class="quiet" onclick={() => openForm('home')}><Plus size={16} /> Record home intake</button>
-            <button class="quiet" onclick={() => openForm('spoilage')}><Plus size={16} /> Record spoilage</button>
+            <button class="quiet" onclick={() => openForm('offcuts')}><Plus size={16} /> Record offcuts</button>
+            <button class="quiet" onclick={() => openForm('drying')}><Plus size={16} /> Start drying</button>
           </div>
         </div>
         <dl class="stock-values">
-          <div class="stock-available"><dt><Package size={15} /> Available</dt><dd>{formatNumber(mushroomInventory.available)} kg</dd></div>
+          <div class="stock-available"><dt><Package size={15} /> Fresh available</dt><dd>{formatNumber(mushroomInventory.available)} kg</dd></div>
           <div><dt>Harvested</dt><dd>{formatNumber(mushroomInventory.harvested)} kg</dd></div>
           <div><dt>Sold</dt><dd>{formatNumber(mushroomInventory.sold)} kg</dd></div>
           <div><dt>Samples</dt><dd>{formatWeight(mushroomInventory.samples)}</dd></div>
-          <div><dt>Home intake</dt><dd>{formatWeight(mushroomInventory.home)}</dd></div>
-          <div><dt>Spoilage</dt><dd>{formatNumber(mushroomInventory.spoiled)} kg</dd></div>
+          <div><dt>Home intake</dt><dd>{formatWeight(mushroomInventory.home + mushroomInventory.offcutsHome)}</dd></div>
+          <div><dt>Direct to drying</dt><dd>{formatWeight(mushroomInventory.drying)}</dd></div>
+          <div><dt>Dried available</dt><dd>{formatWeight(mushroomInventory.driedAvailable)}</dd></div>
+          <div><dt>Offcuts</dt><dd>{formatNumber(mushroomInventory.offcuts)} kg</dd></div>
         </dl>
         {#if mushroomInventory.available < 0}<p class="alert">Recorded outgoing weight exceeds recorded harvests. Check for missing or incorrect weights.</p>{/if}
       </section>
@@ -698,8 +788,8 @@
 
     {#if valid && section === 'production'}
       {#if outputProduct.id === 'mushrooms'}
-        <ReportChart title="Mushroom output and stock used" description="Harvested weight beside the combined weight sold, sampled, taken home, or spoiled. Outgoing weight is recorded on the date it leaves stock."
-          rows={outputChart} labels={['Harvested', 'Sold', 'Samples', 'Home intake', 'Spoilage']}
+        <ReportChart title="Mushroom output and stock used" description="Gross harvest and the weight leaving fresh stock by destination."
+          rows={outputChart} labels={['Harvested', 'Fresh sold', 'Samples', 'Direct home intake', 'Offcuts', 'Direct to drying']}
           bind:interval={outputInterval} format={formatWeight} stacked showTable />
       {:else}
         <ReportChart title={outputProduct.name + ' output and sales'} description={outputProduct.id === 'covo'
@@ -718,8 +808,8 @@
         {@render metric('Breakeven', financials.costs === 0 ? 'No costs yet' : financials.net < 0 ? formatMoney(-financials.net) + ' to go' : 'Reached',
           financials.breakeven ? 'First reached ' + shortDate(financials.breakeven) + ' ' + financials.breakeven.slice(0, 4) : 'Based on recorded activity in this range', Wallet, 'sage')}
       </div>
-      <ReportChart title="Cumulative income and costs" description="Both totals start at zero for the selected date range. Breakeven is reached when recorded sales income covers recorded costs."
-        rows={financials.rows} labels={['Cumulative income', 'Cumulative costs']} bind:interval={financeInterval} format={formatMoney} showTable />
+      <ReportChart title="Revenue and expenses" description="Running totals for the selected date range. Revenue includes cash sales and credit payments received."
+        rows={financials.rows} labels={['Revenue', 'Expenses']} bind:interval={financeInterval} format={formatMoney} lines showTable />
     {/if}
 
     {#if valid && section === 'overview'}
@@ -763,8 +853,12 @@
           </div>
         </section>
       {:else if product.id === 'mushrooms'}
-        <section class="panel overview-note"><span class="tile sage"><ShoppingBasket size={18} /></span><div><h2>Mushroom sales by weight</h2><p>{formatNumber(sum(sales, (entry) => entry.quantity * entry.grams / 1000))} kg sold across {formatNumber(sum(sales, (entry) => entry.quantity))} punnets in this period.</p></div></section>
+        <section class="panel overview-note"><span class="tile sage"><ShoppingBasket size={18} /></span><div><h2>Mushroom sales by weight</h2><p>{formatNumber(sum(sales, (entry) => entry.quantity * entry.grams / 1000))} kg sold in this period, including {formatWeight(sum(sales.filter((entry) => entry.dryingId), (entry) => entry.grams / 1000))} dried.</p></div></section>
       {/if}
+    {/if}
+
+    {#if valid && section === 'expenses'}
+      <ExpenseOverview entries={rows} {formatMoney} />
     {/if}
 
     {#if valid && section === 'settings'}
@@ -831,7 +925,7 @@
       <form onsubmit={recordPayment}>
         <p class="payment-copy">Record the full payment received for {savedSale.label}.</p>
         <div class="fields">
-          <label>Payment date<input type="date" required min={savedSale.date} max={today} bind:value={paymentDate} /></label>
+          <DatePicker label="Payment date" {today} required min={savedSale.date} max={today} bind:value={paymentDate} />
           {#if amount(savedSale) === 0}<label>Price per {savedSale.unit || 'unit'} ({farm.currency})<input type="number" min="0" step="0.01" bind:value={paymentRate} /></label>{/if}
         </div>
         <div class="form-total"><span>Payment received</span><strong>{formatMoney(amount({ ...savedSale, rate: amount(savedSale) > 0 ? savedSale.rate : paymentRate || 0 }))}</strong></div>
@@ -844,15 +938,15 @@
     {:else}
     <form onsubmit={submitEntry}>
       <div class="fields">
-        <label>Product<select value={form.product} disabled={!!form.id || !!product || form.kind === 'spoilage' || isNonSaleUse(form.kind)} onchange={(event) => {
+        <label>Product<select value={form.product} disabled={!!form.id || !!product || form.kind === 'offcuts' || form.kind === 'drying' || isNonSaleUse(form.kind)} onchange={(event) => {
           if (form) {
             form.product = event.currentTarget.value as ProductId;
             applyProductDefaults(form);
           }
         }}>{#each products as item}<option value={item.id}>{item.name}</option>{/each}</select></label>
-        <label>{form.kind === 'batch' ? (form.product === 'covo' ? 'Planting date' : form.product === 'broilers' ? 'Hatch or arrival date' : 'Start date') : form.kind === 'production' && form.product === 'chicks' ? 'Hatch date' : 'Date'}<input type="date" required max={today} bind:value={form.date} /></label>
+        <DatePicker label={form.kind === 'batch' ? (form.product === 'covo' ? 'Planting date' : form.product === 'broilers' ? 'Hatch or arrival date' : 'Start date') : form.kind === 'production' && form.product === 'chicks' ? 'Hatch date' : 'Date'} {today} required max={today} bind:value={form.date} />
         <label class="wide">{form.kind === 'batch' ? 'Batch name' : form.kind === 'expense' ? 'Item or expense name' : 'Record name'}<input required maxlength="100" bind:value={form.label} placeholder={form.kind === 'batch' ? 'e.g. Oyster batch 03' : form.kind === 'expense' ? 'e.g. Mushroom spawn' : 'e.g. Farm gate order'} /></label>
-        {#if form.kind !== 'batch' && form.kind !== 'spoilage' && !isNonSaleUse(form.kind) && (form.kind !== 'sale' || form.product !== 'mushrooms')}
+        {#if form.kind !== 'batch' && form.kind !== 'sample' && (form.kind !== 'sale' || form.product !== 'mushrooms')}
           <label class="wide">Batch{requiresBatch ? '' : ' (optional)'}<select value={form.batch} onchange={(event) => { if (form) form.batch = event.currentTarget.value; }} required={requiresBatch}><option value="">{batchOptions.length ? 'Choose a batch' : 'No batches available'}</option>{#each batchOptions as batch}<option value={batch.id}>{batch.label}</option>{/each}</select></label>
           {#if requiresBatch && !batchOptions.length}<p class="wide muted">Create a batch under {selectedProduct.name} before adding this record.</p>{/if}
         {/if}
@@ -860,20 +954,58 @@
           <label>Payment type<select disabled={!!form.paidOn || savedSale?.paymentType === 'credit'} value={form.paymentType ?? 'cash'} onchange={(event) => {
             if (form) form.paymentType = event.currentTarget.value as PaymentType;
           }}><option value="cash">Cash</option><option value="credit">Credit</option></select></label>
+          <label>Client type (optional)<select value={form.clientType ?? ''} onchange={(event) => {
+            if (form) form.clientType = (event.currentTarget.value || undefined) as Entry['clientType'];
+          }}><option value="">Unspecified</option><option value="corporate">Corporate</option><option value="individual">Individual</option></select></label>
+          {#if form.product === 'mushrooms'}
+            <label class="wide">Mushroom stock<select disabled={!!form.paidOn} value={form.dryingId ?? ''} onchange={(event) => {
+              if (!form) return;
+              const dryingId = event.currentTarget.value;
+              if (dryingId && form.dryingId) { form.dryingId = dryingId; return; }
+              applyProductDefaults(form);
+              form.quantity = 1;
+              form.dryingId = dryingId || undefined;
+              if (dryingId) { form.unit = 'lot'; form.grams = 0; form.rate = 0; }
+            }}><option value="">Fresh mushrooms</option>{#each dryingLots as lot}
+              <option value={lot.id}>Dried &middot; {lot.label} &middot; {entryIndex.get(lot.batch)?.label ?? 'Mushroom batch'} &middot; {lot.date}</option>
+            {/each}</select></label>
+          {/if}
+          {#if form.dryingId}
+            <label>Dried weight sold (g)<input type="number" min="1" step="1" required readonly={!!form.paidOn} bind:value={form.grams} /></label>
+            <label>Total sale price ({farm.currency})<input type="number" min="0" step="0.01" readonly={!!form.paidOn} bind:value={form.rate} /></label>
+          {:else}
           <label>{form.product === 'mushrooms' ? 'Number of punnets' : 'Quantity sold'}<input type="number" min="1" step="1" required readonly={!!form.paidOn} bind:value={form.quantity} /></label>
           <label>Price per {form.unit || 'unit'} ({farm.currency})<input type="number" min="0" step="0.01" readonly={!!form.paidOn} bind:value={form.rate} /></label>
-          {#if form.product === 'mushrooms'}<label>Punnet size (g)<input type="number" min="1" step="1" required bind:value={form.grams} /></label>
+          {#if form.product === 'mushrooms'}<label>Punnet size (g)<input type="number" min="1" step="1" required readonly={!!form.paidOn} bind:value={form.grams} /></label>
           {:else}<label>Sale unit<input required maxlength="30" bind:value={form.unit} /></label>{/if}
+          {/if}
         {:else if form.kind === 'expense'}
+          <label class="wide">Expense category<select required={!form.id} value={form.expenseCategory ?? ''} onchange={(event) => {
+            if (form) form.expenseCategory = (event.currentTarget.value || undefined) as Entry['expenseCategory'];
+          }}>
+            <option value="" disabled={!form.id}>{form.id ? 'Uncategorised' : 'Choose a category'}</option>
+            {#each Object.entries(expenseCategories) as [category, name]}<option value={category}>{name}</option>{/each}
+          </select></label>
           <label>Quantity<input type="number" min="0.001" step="0.001" required bind:value={form.quantity} /></label>
           <label>Unit cost ({farm.currency})<input type="number" min="0" step="0.01" required bind:value={form.rate} /></label>
+        {:else if form.kind === 'home'}
+          <label class="wide">Home intake weight (g)<input type="number" min="1" step="1" required bind:value={form.grams} /></label>
         {:else if isNonSaleUse(form.kind)}
           <label>Number of punnets<input type="number" min="1" step="1" required bind:value={form.quantity} /></label>
           <label>Punnet size (g)<input type="number" min="1" step="1" required bind:value={form.grams} /></label>
-        {:else if form.kind === 'spoilage'}
-          <label class="wide">Weight discarded (kg)<input type="number" min="0.001" step="0.001" required bind:value={form.quantity} /></label>
+        {:else if form.kind === 'offcuts' || form.kind === 'drying'}
+          <label>{form.kind === 'offcuts' ? 'Total offcuts (kg)' : 'Fresh weight before drying (kg)'}<input type="number" min="0.001" step="0.001" required bind:value={form.quantity} /></label>
+          {#if form.kind === 'offcuts'}
+            <label>Offcuts to drying (kg)<input type="number" min="0" max={form.quantity} step="0.001" bind:value={form.routedKg} /></label>
+            <p class="wide muted">Home consumption from offcuts &middot; {formatWeight(Math.max(0, (form.quantity || 0) - (form.routedKg || 0)))}</p>
+          {/if}
+          {#if form.kind === 'drying' || form.routedKg}
+            <label>Dried weight (kg)<input type="number" min="0.001" max={dryingInput(form)} step="0.001" bind:value={form.driedKg} /></label>
+            <DatePicker label="Drying completed on" {today} min={form.date} max={today} required={form.driedKg !== undefined}
+              bind:value={() => form?.driedOn ?? '', (day) => { if (form) form.driedOn = day || undefined; }} />
+          {/if}
         {:else if form.kind === 'production' || form.kind === 'growth'}
-          <label class="wide">{form.kind === 'growth' ? 'Average weight (kg)' : form.product === 'chicks' ? 'Chicks hatched' : form.product === 'broilers' ? 'Birds recorded' : 'Harvest weight (kg)'}<input type="number" min={form.kind === 'growth' || selectedProduct.unit === 'kg' ? 0.001 : 1} step={form.kind === 'growth' || selectedProduct.unit === 'kg' ? 0.001 : 1} required bind:value={form.quantity} /></label>
+          <label class="wide">{form.kind === 'growth' ? 'Average weight (kg)' : form.product === 'chicks' ? 'Chicks hatched' : form.product === 'broilers' ? 'Birds recorded' : 'Total harvest weight (kg)'}<input type="number" min={form.kind === 'growth' || selectedProduct.unit === 'kg' ? 0.001 : 1} step={form.kind === 'growth' || selectedProduct.unit === 'kg' ? 0.001 : 1} required bind:value={form.quantity} /></label>
         {:else if form.product === 'chicks'}
           <label>Breeding hens<input type="number" min="0" step="1" bind:value={form.hens} /></label>
           <label>Breeding cocks<input type="number" min="0" step="1" bind:value={form.cocks} /></label>
@@ -886,7 +1018,10 @@
       {#if formError}<p class="alert" role="alert">{formError}</p>{/if}
       {#if form.kind === 'sale' || form.kind === 'expense'}<div class="form-total"><span>Total{form.grams ? ' · ' + formatNumber((form.quantity || 0) * form.grams / 1000) + ' kg' : ''}</span><strong>{formatMoney(amount({ ...form, quantity: form.quantity || 0, rate: form.rate || 0 }))}</strong></div>{/if}
       {#if isNonSaleUse(form.kind)}<div class="form-total"><span>Weight leaving stock</span><strong>{formatWeight((form.quantity || 0) * (form.grams || 0) / 1000)}</strong></div>{/if}
-      {#if projectedStock !== null}<p class="stock-preview" class:stock-shortfall={projectedStock < 0}>Estimated stock after saving <strong>{formatNumber(projectedStock)} kg</strong></p>{/if}
+      {#if projectedStock !== null}<p class="stock-preview" class:stock-shortfall={projectedStock < 0}>{form.dryingId ? 'Dried stock in this batch after saving' : 'Fresh stock after saving'} <strong>{formatNumber(projectedStock)} kg</strong></p>{/if}
+      {#if !form.dryingId && projectedStock !== null && projectedStock < 0}
+        <p class="alert" role="status">Fresh stock will be negative. Check for unrecorded harvests.</p>
+      {/if}
       {#if form.paidOn}<p class="payment-copy">Payment received {shortDate(form.paidOn)} {form.paidOn.slice(0, 4)}.</p>{/if}
       <div class="dialog-actions">
         {#if form.id}<button type="button" class="danger" disabled={saving} onclick={() =>

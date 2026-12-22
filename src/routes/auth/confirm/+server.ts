@@ -7,19 +7,24 @@ export const GET: RequestHandler = async ({ locals, url }) => {
   const code = url.searchParams.get('code');
   const token_hash = url.searchParams.get('token_hash');
   const type = url.searchParams.get('type');
-  const recovery = type === 'recovery' || url.searchParams.get('flow') === 'recovery';
+  const recoveryRequested = type === 'recovery' || url.searchParams.get('flow') === 'recovery';
 
   if (supabase && locals.authReady) {
-    const result = token_hash && (type === 'email' || type === 'recovery')
-      ? await supabase.auth.verifyOtp({ token_hash, type })
-      : code ? await supabase.auth.exchangeCodeForSession(code) : null;
+    const otpType = type === 'email' || type === 'recovery' || type === 'invite' ? type : null;
+    const otp = token_hash && otpType ? await supabase.auth.verifyOtp({ token_hash, type: otpType }) : null;
+    const exchange = !otp && code ? await supabase.auth.exchangeCodeForSession(code) : null;
+    const result = otp ?? exchange;
+    const credentialSetup = otp
+      ? otpType === 'recovery' || otpType === 'invite'
+      : Boolean(exchange && 'redirectType' in exchange.data && exchange.data.redirectType === 'recovery');
     if (result && !result.error && result.data.session) {
-      if (locals.startActivity(result.data.session.access_token)) {
-        if (recovery) redirect(303, '/auth/reset-password');
+      const accessToken = result.data.session.access_token;
+      if (credentialSetup ? await locals.prepareCredential(accessToken) : await locals.startActivity(accessToken)) {
+        if (credentialSetup) redirect(303, '/auth/reset-password');
         redirect(303, farmDestination(url.searchParams.get('next')));
       }
       await locals.endSession();
     }
   }
-  redirect(303, recovery ? '/auth/forgot-password?expired=1' : '/auth/sign-in?expired=1');
+  redirect(303, recoveryRequested ? '/auth/forgot-password?expired=1' : '/auth/sign-in?expired=1');
 };

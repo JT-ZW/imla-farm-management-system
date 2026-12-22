@@ -1,35 +1,15 @@
 import { readFile } from 'node:fs/promises';
-import { loadEnvFile } from 'node:process';
-import pg from 'pg';
+import { db } from './production-farm-db.mjs';
 
 const migrations = [
   '202612160001_farmapp.sql', '202612160002_farmapp_stock_use.sql',
   '202612160003_farmapp_sale_payment.sql', '202612160004_farmapp_credit_settlement.sql',
-  '202612190005_farmapp_sales_performance.sql'
+  '202612190005_farmapp_sales_performance.sql', '202612220006_farmapp_mushroom_inventory.sql',
+  '202612220007_farmapp_expense_categories.sql', '202612220008_farmapp_staff_security.sql',
+  '202612220009_farmapp_record_changes.sql', '202612220010_farmapp_email_sign_in.sql'
 ];
 const marker = (name) => 'Fieldbook schema migration ' + name.slice(0, 12);
-loadEnvFile(new URL('../.env', import.meta.url));
-function configuredUrl(value, label) {
-  try {
-    return new URL(value);
-  } catch {
-    throw new Error(label + ' is missing or invalid.');
-  }
-}
-const api = configuredUrl(process.env.PUBLIC_SUPABASE_URL || process.env.SUPABASE_URL, 'Supabase project URL');
-const connection = configuredUrl(process.env.SUPABASE_DB_URL, 'Supabase database URL');
-const project = api.hostname.match(/^([a-z0-9]+)\.supabase\.co$/)?.[1];
-const matchingHost = project && connection.hostname === 'db.' + project + '.supabase.co';
-const matchingPooler = project && connection.hostname.endsWith('.pooler.supabase.com') &&
-  decodeURIComponent(connection.username) === 'postgres.' + project;
-if (api.protocol !== 'https:' || (!matchingHost && !matchingPooler) || !['postgres:', 'postgresql:'].includes(connection.protocol)) {
-  throw new Error('The database URL could not be matched to the configured Supabase project.');
-}
-// Let the client verify the TLS certificate independently of URL parameters.
-connection.search = '';
-const certPath = process.env.SUPABASE_DB_CA_FILE;
-const ssl = { rejectUnauthorized: true, ...(certPath ? { ca: await readFile(certPath, 'utf8') } : {}) };
-const db = new pg.Client({ connectionString: connection.href, ssl, connectionTimeoutMillis: 12000 });
+
 
 let stage = 'connect';
 try {
@@ -53,12 +33,18 @@ try {
   const { rows: [verified] } = await db.query(`
     select
       (select count(*)::int from pg_class where oid in
-        (to_regclass('public.farmapp_workspaces'), to_regclass('public.farmapp_records')) and relrowsecurity) as protected_tables,
+        (to_regclass('public.farmapp_workspaces'), to_regclass('public.farmapp_records'),
+        to_regclass('farmapp_private.staff'), to_regclass('farmapp_private.staff_sessions'),
+        to_regclass('farmapp_private.audit_events')) and relrowsecurity) as protected_tables,
       has_function_privilege('authenticated', 'public.farmapp_save_workspace(integer,jsonb)', 'EXECUTE') as user_write,
       has_function_privilege('anon', 'public.farmapp_save_workspace(integer,jsonb)', 'EXECUTE') as guest_write,
-      has_table_privilege('authenticated', 'public.farmapp_records', 'INSERT') as direct_write
+      has_table_privilege('authenticated', 'public.farmapp_records', 'INSERT') as direct_write,
+      has_schema_privilege('authenticated', 'farmapp_private', 'USAGE') as staff_private_schema,
+      has_function_privilege('anon', 'public.farmapp_save_record(integer,jsonb,text,boolean)', 'EXECUTE') as guest_record_write,
+      has_function_privilege('authenticated', 'public.farmapp_save_record(integer,jsonb,text,boolean)', 'EXECUTE') as staff_record_write
   `);
-  if (verified.protected_tables !== 2 || !verified.user_write || verified.guest_write || verified.direct_write) {
+  if (verified.protected_tables !== 5 || !verified.user_write || verified.guest_write || verified.direct_write ||
+    verified.staff_private_schema || verified.guest_record_write || !verified.staff_record_write) {
     throw new Error('Farm table security verification failed.');
   }
   await db.query("notify pgrst, 'reload schema'");
